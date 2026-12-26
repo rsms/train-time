@@ -402,7 +402,9 @@ final class Simulation {
         var bestMiss = slop
         func consider(_ v: Vehicle) {
             let p = v.position
-            guard simd_distance(V2(p.x, p.z), V2(pose.focus.x, pose.focus.z)) < reach,
+            // High things appear further up the screen than the ground below them, by 1.41 times
+            // their height in the overview.
+            guard simd_distance(V2(p.x, p.z), V2(pose.focus.x, pose.focus.z)) < reach + 1.5 * max(p.y, 0),
                   let s = pose.project(p + V3(0, 0.3, 0)) else { return }
             let miss = simd_distance(s.at, tap) - v.size * s.scale
             if miss < bestMiss { bestMiss = miss; best = v }

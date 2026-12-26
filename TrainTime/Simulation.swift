@@ -33,7 +33,6 @@ final class Simulation {
         static let signalGap: Float = 0.5
         static let repickAfter: Float = 15
         static let removeAfter: Float = 40
-        static let forceAfter: Float = 60
         // Level crossings
         static let crossingNear: Float = 1.7
         static let crossingWarn: Float = 9
@@ -79,8 +78,6 @@ final class Simulation {
         let block: Block
         /// Route odometer value where this piece begins.
         var start: Float
-        /// False only when the block was taken by force (the >60 s failsafe).
-        let owned: Bool
         let link: RailLink?
         let crossing: Crossing?
         let station: Bool
@@ -256,7 +253,6 @@ final class Simulation {
     private(set) var junctionTurn = 0
     private(set) var trainRepicks = 0
     private(set) var trainRemovals = 0
-    private(set) var trainForced = 0
     private(set) var trainCrossingConflicts = 0
     private(set) var maxCrossingWait: Float = 0
     var puffCount: Int { puffs.count }
@@ -446,13 +442,6 @@ final class Simulation {
         return h == id
     }
 
-    /// Takes the block if it is free (or already ours). Returns whether we own it.
-    private func take(_ b: Block, _ id: ObjectIdentifier) -> Bool {
-        if let h = blocks[b] { return h == id }
-        blocks[b] = id
-        return true
-    }
-
     private func release(_ b: Block, _ id: ObjectIdentifier) {
         if blocks[b] == id { blocks[b] = nil }
     }
@@ -547,7 +536,7 @@ final class Simulation {
             vehicles.append(v)
         }
         let rearBehind = off + prevLen / 2
-        let piece = Piece(path: path, block: .link(l), start: 0, owned: true, link: l,
+        let piece = Piece(path: path, block: .link(l), start: 0, link: l,
                           crossing: crossingOf(l), station: false)
         let t = Train(pieces: [piece], odo: rearAt + rearBehind, cruise: cruise, vehicles: vehicles,
                       frontAhead: frontAhead, rearBehind: rearBehind, passenger: passenger)
@@ -565,7 +554,7 @@ final class Simulation {
     private func removeTrain(at i: Int) {
         let t = trains[i]
         let id = ObjectIdentifier(t)
-        for p in t.pieces where p.owned { release(p.block, id) }
+        for p in t.pieces { release(p.block, id) }
         for v in t.vehicles {
             steamByHolder[ObjectIdentifier(v.holder)] = nil
             v.holder.removeAllActions()
@@ -617,40 +606,42 @@ final class Simulation {
     }
 
     /// Reserves the next junction and the link after it, together, so a train never has to
-    /// stop inside a junction. Returns false if either block is taken (unless forced).
-    @discardableResult
-    private func extend(_ t: Train, force: Bool) -> Bool {
-        guard let last = t.pieces.last, let l = last.link else { return false }
+    /// stop inside a junction. Does nothing while either block is taken: a train only ever
+    /// enters blocks it owns, however long it has waited, so two trains can never touch.
+    ///
+    /// Waiting forever is not possible either. Every junction has an exit along its endless
+    /// east-west line, trains fit wholly on a link, and `repick` switches a waiting train to
+    /// any free exit. The leading train of a line always has free track, so queues drain.
+    private func extend(_ t: Train) {
+        guard let last = t.pieces.last, let l = last.link else { return }
         let h = World.linkHead(l)
         if t.exit == nil { t.exit = chooseExit(h.k, h.m, from: h.arm) }
-        guard let b = t.exit else { return false }
+        guard let b = t.exit else { return }
         let id = ObjectIdentifier(t)
         let nb = Block.node(h.k, h.m)
         let nl = World.armLink(h.k, h.m, b)
         let lb = Block.link(nl)
-        if !force {
-            let linkFree = isFree(lb, id)
-            // First come, first served: a train that has been waiting for this junction (with
-            // its way out already clear) goes before trains that only just turned up.
-            if let r = junctionRequests[nb], r.id != id, r.wait > t.wait { return false }
-            if !(isFree(nb, id) && linkFree) {
-                if t.wait > 0, junctionNextRequests[nb].map({ $0.wait < t.wait }) ?? true {
-                    junctionNextRequests[nb] = (id, t.wait)
-                }
-                return false
+        guard isFree(lb, id) else { return }
+        // First come, first served among trains whose way out is clear: whoever has waited
+        // longest for this junction goes before trains that only just turned up.
+        if let r = junctionRequests[nb], r.id != id, r.wait > t.wait { return }
+        guard isFree(nb, id) else {
+            if t.wait > 0, junctionNextRequests[nb].map({ $0.wait < t.wait }) ?? true {
+                junctionNextRequests[nb] = (id, t.wait)
             }
+            return
         }
-        let ownN = take(nb, id), ownL = take(lb, id)
+        blocks[nb] = id
+        blocks[lb] = id
         let cp = World.connectorPath(h.k, h.m, from: h.arm, to: b)
         let station = !World.armExists(h.k, h.m, .south) && !World.armExists(h.k, h.m, .north)
-        let jp = Piece(path: cp, block: nb, start: last.end, owned: ownN, link: nil, crossing: nil, station: station)
-        let lp = Piece(path: linkPath(nl), block: lb, start: jp.end, owned: ownL, link: nl,
+        let jp = Piece(path: cp, block: nb, start: last.end, link: nil, crossing: nil, station: station)
+        let lp = Piece(path: linkPath(nl), block: lb, start: jp.end, link: nl,
                        crossing: crossingOf(nl), station: false)
         t.pieces.append(jp)
         t.pieces.append(lp)
         if b == h.arm.opposite { junctionStraight += 1 } else { junctionTurn += 1 }
         t.exit = nil
-        return true
     }
 
     /// While waiting a long time, switch to another exit whose blocks are free.
@@ -707,7 +698,7 @@ final class Simulation {
         if let co = straddledCrossing(t, restFront: lastEnd0 - K.signalGap) {
             decide = min(decide, co - 2.0 - stopDist - 1.5)
         }
-        if front > decide { extend(t, force: false) }
+        if front > decide { extend(t) }
 
         // 2. Speed limits.
         var target = t.cruise
@@ -716,7 +707,9 @@ final class Simulation {
         if t.pieces.count != t.holdPieces { t.holdBefore = nil }      // got new blocks: decide afresh
         if let h = t.holdBefore {
             stop = min(stop, h)
-        } else if let co = straddledCrossing(t, restFront: stop), front + stopDist <= co - 2.0 + 0.05 {
+        } else if let co = straddledCrossing(t, restFront: stop), front + stopDist <= co - 2.0 + 0.05,
+                  // Rather block the road than the junction behind us: that could gridlock.
+                  co - 2.0 - t.length >= t.pieces[t.pieces.count - 1].start {
             stop = co - 2.0
             t.holdBefore = stop
             t.holdPieces = t.pieces.count
@@ -786,7 +779,7 @@ final class Simulation {
         var dropped = false
         while t.pieces.count > 1 && t.pieces[0].end < rear - 0.1 {
             let p = t.pieces.removeFirst()
-            if p.owned { release(p.block, id) }
+            release(p.block, id)
             dropped = true
         }
         if dropped {
@@ -797,7 +790,7 @@ final class Simulation {
             t.holdPieces = t.pieces.count
         }
 
-        // 5. Failsafes against gridlock.
+        // 5. Long waits: try another way out, or quietly disappear when nobody is looking.
         if t.speed < 0.05 && t.dwell <= 0 { t.wait += dt } else { t.wait = 0 }
         let signalHeld = t.signalStop - front < 0.3      // standing at the end of our blocks (or short of a crossing)
         if t.wait > K.repickAfter && signalHeld && repick(t) { trainRepicks += 1 }
@@ -805,10 +798,6 @@ final class Simulation {
             t.remove = true
             trainRemovals += 1
             return
-        }
-        if t.wait > K.forceAfter && signalHeld {
-            if extend(t, force: true) { trainForced += 1 }
-            t.wait = 0
         }
 
         // 6. Nodes and steam.

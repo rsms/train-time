@@ -73,6 +73,8 @@ struct ChaseCamera {
     static let sight: Float = 46
     /// Vehicles further than this from the followed one are half lost in the haze.
     static let tapReach: Float = 30
+    /// Aircraft stand out against the sky until the haze is about four fifths.
+    static let flyerReach: Float = 42
     private static let fov: Float = 50 * .pi / 180
     private static let restPitch: Float = 0.33
     /// Rides a little to one side, to show the length of the vehicle and not just its back.

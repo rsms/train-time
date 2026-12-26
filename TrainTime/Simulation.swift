@@ -395,16 +395,17 @@ final class Simulation {
     // MARK: Picking
 
     /// The vehicle nearest to a tap, or nil. `at` and `slop` (how far a small finger may miss)
-    /// are in units of half the screen height; see `CameraPose.project`. Vehicles further than
-    /// `reach` from the camera's focus are too far off to be seen or are not being drawn.
+    /// are in units of half the screen height; see `CameraPose.project`. Vehicles on the ground
+    /// further than `reach` from the camera's focus are too far off to be seen or are not being
+    /// drawn. Higher ones can be seen from further away.
     func vehicle(at tap: V2, slop: Float, reach: Float, seenFrom pose: CameraPose) -> Vehicle? {
         var best: Vehicle?
         var bestMiss = slop
-        func consider(_ v: Vehicle) {
+        func consider(_ v: Vehicle, atLeast: Float = 0) {
             let p = v.position
             // High things appear further up the screen than the ground below them, by 1.41 times
             // their height in the overview.
-            guard simd_distance(V2(p.x, p.z), V2(pose.focus.x, pose.focus.z)) < reach + 1.5 * max(p.y, 0),
+            guard simd_distance(V2(p.x, p.z), V2(pose.focus.x, pose.focus.z)) < max(reach + 1.5 * max(p.y, 0), atLeast),
                   let s = pose.project(p + V3(0, 0.3, 0)) else { return }
             let miss = simd_distance(s.at, tap) - v.size * s.scale
             if miss < bestMiss { bestMiss = miss; best = v }
@@ -412,10 +413,10 @@ final class Simulation {
         for t in trains {
             for v in t.vehicles where !World.railCovered(v.pos.x, v.pos.z) { consider(v) }
         }
-        cars.forEach(consider)
-        boats.forEach(consider)
-        sky.flyers.forEach(consider)
-        for rides in regionRides.values { rides.forEach(consider) }
+        for c in cars { consider(c) }
+        for b in boats { consider(b) }
+        for f in sky.flyers { consider(f, atLeast: ChaseCamera.flyerReach) }
+        for rides in regionRides.values { for r in rides { consider(r) } }
         return best
     }
 

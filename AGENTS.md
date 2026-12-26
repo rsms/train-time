@@ -159,7 +159,8 @@ Simulator for gestures. Pan far enough to unload regions, then return and
 check for seams, missing scenery or duplicate gates. Pinch around a landmark
 and tap the landscape to glide. Tap a train, car, boat and aircraft to ride
 along; drag to look round, pinch to move closer, tap another vehicle to switch
-and tap anything else to return. Follow a train through a tunnel. Exercise the
+and tap anything else to return. A ride ends by itself after ten minutes
+without a touch. Follow a train through a tunnel. Exercise the
 changed behaviour on an iPad when available, especially for touch, sustained
 performance and Guided Access.
 

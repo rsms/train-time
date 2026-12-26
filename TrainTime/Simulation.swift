@@ -395,12 +395,15 @@ final class Simulation {
     // MARK: Picking
 
     /// The vehicle nearest to a tap, or nil. `at` and `slop` (how far a small finger may miss)
-    /// are in units of half the screen height; see `CameraPose.project`.
-    func vehicle(at tap: V2, slop: Float, seenFrom pose: CameraPose) -> Vehicle? {
+    /// are in units of half the screen height; see `CameraPose.project`. Vehicles further than
+    /// `reach` from the camera's focus are too far off to be seen or are not being drawn.
+    func vehicle(at tap: V2, slop: Float, reach: Float, seenFrom pose: CameraPose) -> Vehicle? {
         var best: Vehicle?
         var bestMiss = slop
         func consider(_ v: Vehicle) {
-            guard let s = pose.project(v.position + V3(0, 0.3, 0)) else { return }
+            let p = v.position
+            guard simd_distance(V2(p.x, p.z), V2(pose.focus.x, pose.focus.z)) < reach,
+                  let s = pose.project(p + V3(0, 0.3, 0)) else { return }
             let miss = simd_distance(s.at, tap) - v.size * s.scale
             if miss < bestMiss { bestMiss = miss; best = v }
         }
@@ -714,7 +717,8 @@ final class Simulation {
             stop = min(stop, h)
         } else if let co = straddledCrossing(t, restFront: stop), front + stopDist <= co - 2.0 + 0.05,
                   // Rather block the road than the junction behind us: that could gridlock.
-                  co - 2.0 - t.length >= t.pieces[t.pieces.count - 1].start {
+                  // (Step 4 lets go of the junction once the tail is 0.1 past it.)
+                  co - 2.0 - t.length >= t.pieces[t.pieces.count - 1].start + 0.2 {
             stop = co - 2.0
             t.holdBefore = stop
             t.holdPieces = t.pieces.count

@@ -71,6 +71,8 @@ struct ChaseCamera {
     static let defaultDistance: Float = 5
     /// How far the chase view sees before the haze hides everything.
     static let sight: Float = 46
+    /// Vehicles further than this from the followed one are half lost in the haze.
+    static let tapReach: Float = 30
     private static let fov: Float = 50 * .pi / 180
     private static let restPitch: Float = 0.33
     /// Rides a little to one side, to show the length of the vehicle and not just its back.
@@ -82,6 +84,9 @@ struct ChaseCamera {
     private(set) var pose: CameraPose
     /// Gap to a newly picked vehicle; fades away so the camera flies over to it.
     private var catchUp = V3(0, 0, 0)
+    /// Looks a little ahead of the vehicle.
+    private var lead: V2
+    private static let leadDistance: Float = 0.8
     private var lift: Float = 0
     private var pitch: Float = restPitch
     private var wantLift: Float = 0
@@ -94,6 +99,7 @@ struct ChaseCamera {
         pose = CameraPose(focus: p, yaw: yaw, pitch: Self.restPitch,
                           halfHeight: Self.defaultDistance * tan(Self.fov / 2), fov: Self.fov)
         followed = p
+        lead = heading * Self.leadDistance
     }
 
     private var baseYaw: Float { pose.yaw - lastOrbit.x }
@@ -129,10 +135,11 @@ struct ChaseCamera {
             probe(p, yaw: yaw, distance: distance)
         }
         let ease = 1 - exp(-3 * dt)
+        lead += (heading * Self.leadDistance - lead) * ease
         lift += (wantLift - lift) * ease
         pitch += (wantPitch - pitch) * ease
 
-        pose.focus = p + catchUp + V3(heading.x * 0.8, 0.7 + lift, heading.y * 0.8)
+        pose.focus = p + catchUp + V3(lead.x, 0.7 + lift, lead.y)
         pose.yaw = yaw
         pose.pitch = min(max(pitch + orbit.y, 0.12), Self.steepestPitch)
         pose.halfHeight = distance * tan(Self.fov / 2)

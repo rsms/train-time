@@ -22,6 +22,11 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
     private var chasing = false
     private var chaseDistance = ChaseCamera.defaultDistance
     private var orbit = V2(0, 0)
+    /// Seconds since the last gesture.
+    private var untouched: Float = 0
+    /// Rides end after this long without a touch: an aircraft would otherwise carry the camera
+    /// off for hours, to where coordinates get too coarse to draw smoothly.
+    private static let longestRide: Float = 600
 
     // Chase state. Render thread only.
     private var ride: Vehicle?
@@ -148,6 +153,7 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
         let t = g.translation(in: scnView)
         g.setTranslation(.zero, in: scnView)
         lock.lock(); defer { lock.unlock() }
+        untouched = 0
         let h = viewSize.height
         if chasing {
             touching = g.state == .began || g.state == .changed
@@ -180,6 +186,7 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
         guard s.isFinite, s > 0.01 else { return }
         let loc = g.location(in: scnView)
         lock.lock(); defer { lock.unlock() }
+        untouched = 0
         if chasing {
             chaseDistance = min(max(chaseDistance / s, ChaseCamera.minDistance), ChaseCamera.maxDistance)
             return
@@ -193,7 +200,7 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
 
     @objc private func onTap(_ g: UITapGestureRecognizer) {
         let loc = g.location(in: scnView)
-        lock.lock(); tap = loc; lock.unlock()        // the render thread knows where the vehicles are
+        lock.lock(); tap = loc; untouched = 0; lock.unlock()        // the render thread knows where the vehicles are
     }
 
     // MARK: Frame update (render thread)
@@ -208,7 +215,8 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
             tap = nil
             handleTap(p, size)
         }
-        if let v = ride, v.gone { ride = nil }
+        untouched = touching ? 0 : untouched + dt
+        if let v = ride, v.gone || untouched > GameViewController.longestRide { ride = nil }
         chasing = ride != nil
         if let v = ride {
             target = V2(v.position.x, v.position.z)      // where the overview returns to
@@ -226,7 +234,7 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
             }
         }
         let tgt = target, z = zoom, distance = chaseDistance, look = orbit
-        let moving = touching || glideTo != nil || simd_length_squared(velocity) > 1e-4
+        let moving = untouched < 0.1 || glideTo != nil || simd_length_squared(velocity) > 1e-4
         lock.unlock()
 
         let pose = updateCamera(dt, tgt, z, distance, look)
@@ -256,9 +264,11 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
     private func handleTap(_ p: CGPoint, _ size: CGSize) {
         let half = Float(max(size.height, 1)) / 2
         let c = CGPoint(x: p.x - size.width / 2, y: p.y - size.height / 2)
-        if let v = sim.vehicle(at: V2(Float(c.x), -Float(c.y)) / half, slop: 44 / half, seenFrom: currentPose) {
-            if v !== ride { orbit = V2(0, 0) }
+        let wide = viewRadius(zoom: zoom, size: size)
+        let reach = wide + (ChaseCamera.tapReach - wide) * smoothBlend
+        if let v = sim.vehicle(at: V2(Float(c.x), -Float(c.y)) / half, slop: 44 / half, reach: reach, seenFrom: currentPose) {
             if chaseBlend == 0 {
+                orbit = V2(0, 0)
                 chaseDistance = ChaseCamera.defaultDistance
                 chase = ChaseCamera(at: v.position, heading: v.heading)
             } else {
@@ -285,7 +295,7 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
             if chaseBlend == 1 { chase?.unwind() }
             chaseBlend = max(0, chaseBlend - step)
         }
-        if chaseBlend == 0 { chase = nil }
+        if ride == nil && chaseBlend == 0 { chase = nil }
         let overview = CameraPose.overview(target, zoom: zoom)
         currentPose = chase.map { CameraPose.mix(overview, $0.pose, smoothBlend) } ?? overview
         return currentPose

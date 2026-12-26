@@ -16,8 +16,8 @@ extension Gen {
     private static let earth = rgb(0xCFA878)
     private static let concrete = rgb(0xD9D5CC)
 
-    /// Neighbouring regions use different stretches of this list, so there is always something
-    /// new next door. The order spreads similar places apart.
+    /// Neighbouring regions use different stretches of this list and share at most two places,
+    /// so there is always something new next door. The order spreads similar places apart.
     private static let meadow: [Landmark] = [
         Landmark(w: 8, d: 6, floor: grass, draw: Gen.farm),
         Landmark(w: 6, d: 6, floor: grass, draw: Gen.castle),
@@ -41,7 +41,7 @@ extension Gen {
 
     func landmarks() {
         let n = Gen.meadow.count
-        let first = ((rx &* 6 &+ rz &* 11) % n + n) % n
+        let first = ((rx &* 4 &+ rz &* 8) % n + n) % n
         for k in 0..<Gen.perRegion { place(Gen.meadow[(first + k) % n], levels: 1...4) }
         if (rx &+ rz) & 1 == 0 { place(Landmark(w: 5, d: 4, floor: nil, draw: Gen.beachParty), levels: 0...0) }
         if (rx &+ rz) & 1 != 0 { place(Landmark(w: 5, d: 4, floor: nil, draw: Gen.mine), levels: 5...7) }

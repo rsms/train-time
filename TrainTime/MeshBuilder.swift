@@ -1,3 +1,4 @@
+import Metal
 import SceneKit
 import simd
 
@@ -7,20 +8,26 @@ func rgb(_ hex: UInt32) -> V3 {
     return V3(pow(r, 2.2), pow(g, 2.2), pow(b, 2.2))
 }
 
-/// Accumulates coloured triangles and turns them into one SCNGeometry (one draw call).
+/// Accumulates coloured triangles and turns them into SCNGeometry (one draw call each).
 /// Everything in the game — terrain, tracks, houses, trees, vehicles — is modelled with this.
 ///
 /// Coordinates: y is up. All shapes are emitted through the current transform `xf`
 /// (set with `setXf`, clear with `resetXf`). Face winding is fixed automatically
 /// from the `out` hint, so callers never have to think about vertex order.
 final class MeshBuilder {
-    private(set) var pos: [V3] = []
-    private var nrm: [V3] = []
-    private var col: [SIMD4<Float>] = []
+    /// Interleaved, 24 bytes: half the memory and vertex bandwidth of separate float sources.
+    private struct Vertex {
+        let x: Float, y: Float, z: Float
+        let normal: SIMD4<Int8>
+        let color: SIMD4<UInt16>
+    }
+
+    private var verts: [Vertex] = []
     private var idx: [UInt32] = []
     var xf = matrix_identity_float4x4
 
     var isEmpty: Bool { idx.isEmpty }
+    var vertexCount: Int { verts.count }
 
     /// Place following shapes at `p`, rotated `yaw` radians about y (yaw maps local +z to (sin, 0, cos)), uniformly scaled.
     func setXf(at p: V3, yaw: Float = 0, scale: Float = 1) {
@@ -37,7 +44,19 @@ final class MeshBuilder {
 
     @inline(__always) private func tn(_ n: V3) -> V3 {
         let v = xf * SIMD4(n.x, n.y, n.z, 0)
-        return simd_normalize(V3(v.x, v.y, v.z))
+        let l = simd_length(v)
+        return l > 1e-9 ? V3(v.x, v.y, v.z) / l : V3(0, 1, 0)
+    }
+
+    private static func pack(_ c: V3) -> SIMD4<UInt16> {
+        let v = simd_clamp(c, V3(0, 0, 0), V3(1, 1, 1)) * 65535
+        return SIMD4(UInt16(v.x), UInt16(v.y), UInt16(v.z), 65535)
+    }
+
+    @inline(__always) private func add(_ p: V3, _ n: V3, _ c: SIMD4<UInt16>) {
+        let q = n * 127
+        verts.append(Vertex(x: p.x, y: p.y, z: p.z,
+                            normal: SIMD4(Int8(q.x), Int8(q.y), Int8(q.z), 0), color: c))
     }
 
     /// Flat convex polygon. `out` is any vector pointing roughly away from the solid (local space).
@@ -48,10 +67,9 @@ final class MeshBuilder {
         n /= len
         let flip = simd_dot(n, out) < 0
         if flip { n = -n }
-        let base = UInt32(pos.count)
-        let wn = tn(n)
-        let c4 = SIMD4<Float>(color.x, color.y, color.z, 1)
-        for v in p { pos.append(tp(v)); nrm.append(wn); col.append(c4) }
+        let base = UInt32(verts.count)
+        let wn = tn(n), c4 = Self.pack(color)
+        for v in p { add(tp(v), wn, c4) }
         for i in 1..<(p.count - 1) {
             idx.append(base)
             if flip { idx.append(base + UInt32(i + 1)); idx.append(base + UInt32(i)) }
@@ -60,11 +78,11 @@ final class MeshBuilder {
     }
 
     /// Axis-aligned box centred at `c`.
-    func box(_ c: V3, _ s: V3, _ color: V3, top: V3? = nil) {
+    func box(_ c: V3, _ s: V3, _ color: V3, top: V3? = nil, bottom: Bool = true) {
         let h = s / 2
         let x0 = c.x - h.x, x1 = c.x + h.x, y0 = c.y - h.y, y1 = c.y + h.y, z0 = c.z - h.z, z1 = c.z + h.z
         face([V3(x0, y1, z0), V3(x0, y1, z1), V3(x1, y1, z1), V3(x1, y1, z0)], top ?? color, out: V3(0, 1, 0))
-        face([V3(x0, y0, z0), V3(x1, y0, z0), V3(x1, y0, z1), V3(x0, y0, z1)], color, out: V3(0, -1, 0))
+        if bottom { face([V3(x0, y0, z0), V3(x1, y0, z0), V3(x1, y0, z1), V3(x0, y0, z1)], color, out: V3(0, -1, 0)) }
         face([V3(x0, y0, z0), V3(x0, y0, z1), V3(x0, y1, z1), V3(x0, y1, z0)], color, out: V3(-1, 0, 0))
         face([V3(x1, y0, z0), V3(x1, y0, z1), V3(x1, y1, z1), V3(x1, y1, z0)], color, out: V3(1, 0, 0))
         face([V3(x0, y0, z0), V3(x1, y0, z0), V3(x1, y1, z0), V3(x0, y1, z0)], color, out: V3(0, 0, -1))
@@ -72,8 +90,9 @@ final class MeshBuilder {
     }
 
     /// Box whose bottom centre is at (x, y, z): w along x, h up, d along z.
+    /// It has no underside, which the cameras never see on anything standing on the ground.
     func block(_ x: Float, _ y: Float, _ z: Float, _ w: Float, _ h: Float, _ d: Float, _ color: V3, top: V3? = nil) {
-        box(V3(x, y + h / 2, z), V3(w, h, d), color, top: top)
+        box(V3(x, y + h / 2, z), V3(w, h, d), color, top: top, bottom: false)
     }
 
     /// Gable roof sitting on y, ridge along z. `end` colours the two triangular gable walls.
@@ -114,8 +133,8 @@ final class MeshBuilder {
         defer { xf = saved }
 
         let n = profile.count
-        let base = UInt32(pos.count)
-        let c4 = SIMD4<Float>(color.x, color.y, color.z, 1)
+        let base = UInt32(verts.count)
+        let c4 = Self.pack(color)
         for i in 0..<n {
             let a = profile[max(i - 1, 0)], b = profile[min(i + 1, n - 1)]
             var nr = b.1 - a.1, ny = -(b.0 - a.0)
@@ -124,9 +143,7 @@ final class MeshBuilder {
             for j in 0...segs {
                 let t = Float(j) / Float(segs) * 2 * .pi
                 let cs = cos(t), sn = sin(t)
-                pos.append(tp(V3(profile[i].0 * cs, profile[i].1, profile[i].0 * sn)))
-                nrm.append(tn(V3(nr * cs, ny, nr * sn)))
-                col.append(c4)
+                add(tp(V3(profile[i].0 * cs, profile[i].1, profile[i].0 * sn)), tn(V3(nr * cs, ny, nr * sn)), c4)
             }
         }
         let w = UInt32(segs + 1)
@@ -185,18 +202,64 @@ final class MeshBuilder {
         return m
     }()
 
-    func geometry() -> SCNGeometry {
-        let n = pos.count
-        func src(_ data: Data, _ sem: SCNGeometrySource.Semantic, _ comps: Int) -> SCNGeometrySource {
-            SCNGeometrySource(data: data, semantic: sem, vectorCount: n, usesFloatComponents: true,
-                              componentsPerVector: comps, bytesPerComponent: 4, dataOffset: 0, dataStride: 16)
+    private static let device: MTLDevice = {
+        guard let d = MTLCreateSystemDefaultDevice() else { fatalError("Train Time needs Metal") }
+        return d
+    }()
+
+    func geometry() -> SCNGeometry { Self.geometry(verts, idx) }
+
+    /// Splits the mesh into `n` x `n` squares of ground of side `size` from `origin`, one node
+    /// each, so SceneKit can skip what is off screen both in the picture and in the shadow map.
+    func chunkNodes(origin: V2, size: Float, n: Int) -> [SCNNode] {
+        let verts = verts, idx = idx
+        var triangles = [[Int]](repeating: [], count: n * n)
+        for t in stride(from: 0, to: idx.count, by: 3) {
+            let a = verts[Int(idx[t])], b = verts[Int(idx[t + 1])], c = verts[Int(idx[t + 2])]
+            let i = Int(((a.x + b.x + c.x) / 3 - origin.x) / size), j = Int(((a.z + b.z + c.z) / 3 - origin.y) / size)
+            triangles[min(max(i, 0), n - 1) + min(max(j, 0), n - 1) * n].append(t)
         }
-        let ps = src(pos.withUnsafeBufferPointer { Data(buffer: $0) }, .vertex, 3)
-        let ns = src(nrm.withUnsafeBufferPointer { Data(buffer: $0) }, .normal, 3)
-        let cs = src(col.withUnsafeBufferPointer { Data(buffer: $0) }, .color, 4)
-        let el = SCNGeometryElement(data: idx.withUnsafeBufferPointer { Data(buffer: $0) },
-                                    primitiveType: .triangles, primitiveCount: idx.count / 3, bytesPerIndex: 4)
-        let g = SCNGeometry(sources: [ps, ns, cs], elements: [el])
+        var out: [SCNNode] = []
+        var remap = [UInt32](repeating: .max, count: verts.count)
+        for ts in triangles where !ts.isEmpty {
+            var cv: [Vertex] = [], ci: [UInt32] = []
+            cv.reserveCapacity(ts.count * 2)
+            ci.reserveCapacity(ts.count * 3)
+            for t in ts {
+                for i in t..<(t + 3) {
+                    let v = Int(idx[i])
+                    if remap[v] == .max {
+                        remap[v] = UInt32(cv.count)
+                        cv.append(verts[v])
+                    }
+                    ci.append(remap[v])
+                }
+            }
+            for t in ts { for i in t..<(t + 3) { remap[Int(idx[i])] = .max } }
+            out.append(SCNNode(geometry: Self.geometry(cv, ci)))
+        }
+        return out
+    }
+
+    private static func geometry(_ verts: [Vertex], _ idx: [UInt32]) -> SCNGeometry {
+        precondition(!verts.isEmpty && !idx.isEmpty, "empty mesh")
+        let stride = MemoryLayout<Vertex>.stride
+        guard let buf = device.makeBuffer(bytes: verts, length: verts.count * stride, options: .storageModeShared)
+        else { fatalError("out of memory for \(verts.count) vertices") }
+        func src(_ sem: SCNGeometrySource.Semantic, _ format: MTLVertexFormat, _ offset: Int) -> SCNGeometrySource {
+            SCNGeometrySource(buffer: buf, vertexFormat: format, semantic: sem,
+                              vertexCount: verts.count, dataOffset: offset, dataStride: stride)
+        }
+        let el = verts.count <= Int(UInt16.max)
+            ? SCNGeometryElement(indices: idx.map { UInt16($0) }, primitiveType: .triangles)
+            : SCNGeometryElement(indices: idx, primitiveType: .triangles)
+        let g = SCNGeometry(sources: [src(.vertex, .float3, 0), src(.normal, .char4Normalized, 12),
+                                      src(.color, .ushort4Normalized, 16)], elements: [el])
+        var lo = V3(repeating: .greatestFiniteMagnitude), hi = -lo
+        for v in verts { let p = V3(v.x, v.y, v.z); lo = simd_min(lo, p); hi = simd_max(hi, p) }
+        precondition(lo.x.isFinite && lo.y.isFinite && lo.z.isFinite && hi.x.isFinite && hi.y.isFinite && hi.z.isFinite,
+                     "non-finite vertex")
+        g.boundingBox = (SCNVector3(lo), SCNVector3(hi))     // SceneKit cannot derive it from a Metal buffer
         g.materials = [MeshBuilder.material]
         return g
     }

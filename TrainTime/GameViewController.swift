@@ -2,29 +2,50 @@ import UIKit
 import SceneKit
 import simd
 
-/// Hosts the SceneKit view: isometric camera, pan / pinch / tap, and streaming of
-/// world regions in and out around wherever the camera is looking.
+/// Hosts the SceneKit view: overview camera with pan / pinch / tap, the chase view behind a
+/// tapped vehicle, and streaming of world regions in and out around the camera.
 final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGestureRecognizerDelegate {
     private let scnView = SCNView()
-    private let scene = SCNScene()
-    private let rig = SCNNode()          // sits on the ground at the point the camera looks at
-    private let cameraNode = SCNNode()
-    private let sunNode = SCNNode()
-    private let worldRoot = SCNNode()
+    private let stage = Stage()
     private var sim: Simulation!
 
-    // Camera state. Written by gestures (main thread), read by the render thread.
+    // Camera controls. Written by gestures (main thread), read by the render thread.
     private let lock = NSLock()
     private var target = V2(24, 24)
-    private var zoom: Float = 13         // orthographic scale = half the screen height in world units
+    private var zoom: Float = 13         // half the screen height in world units
     private var velocity = V2(0, 0)
     private var glideTo: V2?
     private var touching = false
     private var viewSize = CGSize(width: 1376, height: 1032)
-    private var pokes: [SCNNode] = []
+    private var tap: CGPoint?
+    /// True while riding along with a vehicle: drags look around and pinches move closer.
+    private var chasing = false
+    private var chaseDistance = ChaseCamera.defaultDistance
+    private var orbit = V2(0, 0)
+    /// Seconds since the last gesture.
+    private var untouched: Float = 0
+    /// Rides end after this long without a touch: an aircraft would otherwise carry the camera
+    /// off for hours, to where coordinates get too coarse to draw smoothly.
+    private static let longestRide: Float = 600
+
+    // Chase state. Render thread only.
+    private var ride: Vehicle?
+    private var chase: ChaseCamera?
+    /// 0 in the overview, 1 in the chase view.
+    private var chaseBlend: Float = 0
+    private static let swoopTime: Float = 1.5
+
+    // Frame rate. Traffic is slow enough to look smooth at 30 fps, which halves the work and
+    // saves the battery; anything the child's fingers or the camera swoop move gets 60.
+    private static let idleFPS = 30
+    private static let activeFPS = 60
+    private var activeTimer: Float = 0
+    private var fps = idleFPS
 
     private static let minZoom: Float = 5
     private static let maxZoom: Float = 28
+    /// Zoomed out beyond this, flowers and other tiny things are too small to see.
+    private static let detailZoom: Float = 19
     // Ground directions of screen-right and screen-up for the fixed isometric view.
     private static let right = V2(0.70710678, -0.70710678)
     private static let up = V2(-0.70710678, -0.70710678)
@@ -39,8 +60,7 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
     private let buildQueue = DispatchQueue(label: "traintime.regions", qos: .userInitiated, attributes: .concurrent)
     private var lastTime: TimeInterval = 0
     private var streamTimer: Float = 1
-
-    static let categoryScenery = 4       // static scenery is excluded from tap hit-tests
+    private var showDetail = true
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -50,80 +70,20 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let waterColor = UIColor(red: 0.40, green: 0.80, blue: 0.86, alpha: 1)
-        view.backgroundColor = waterColor
+        view.backgroundColor = Stage.sky
 
         scnView.frame = view.bounds
         scnView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        scnView.scene = scene
-        scnView.backgroundColor = waterColor
+        scnView.scene = stage.scene
+        scnView.backgroundColor = Stage.sky
         scnView.antialiasingMode = .multisampling4X
-        scnView.preferredFramesPerSecond = 60
+        scnView.preferredFramesPerSecond = fps
         scnView.isMultipleTouchEnabled = true
+        scnView.pointOfView = stage.cameraNode
         view.addSubview(scnView)
-        scene.background.contents = waterColor
 
-        // Camera: orthographic, true isometric (yaw 45°, pitch -35.264°).
-        let cam = SCNCamera()
-        cam.usesOrthographicProjection = true
-        cam.orthographicScale = Double(zoom)
-        cam.zNear = 1
-        cam.zFar = 600
-        cameraNode.camera = cam
-        cameraNode.simdPosition = simd_normalize(V3(1, 1, 1)) * 260
-        cameraNode.eulerAngles = SCNVector3(-0.6154797, Float.pi / 4, 0)
-        rig.addChildNode(cameraNode)
-        scene.rootNode.addChildNode(rig)
-        scnView.pointOfView = cameraNode
-
-        // Light: cool ambient + warm sun from the upper left with soft shadows.
-        let ambient = SCNLight()
-        ambient.type = .ambient
-        ambient.intensity = 430
-        ambient.color = UIColor(red: 0.90, green: 0.93, blue: 1.0, alpha: 1)
-        let ambientNode = SCNNode()
-        ambientNode.light = ambient
-        scene.rootNode.addChildNode(ambientNode)
-
-        let sun = SCNLight()
-        sun.type = .directional
-        sun.intensity = 730
-        sun.color = UIColor(red: 1.0, green: 0.96, blue: 0.88, alpha: 1)
-        sun.castsShadow = true
-        sun.shadowMode = .forward
-        sun.shadowColor = UIColor(red: 0.12, green: 0.16, blue: 0.32, alpha: 0.42)
-        sun.shadowRadius = 2.5
-        sun.shadowSampleCount = 12
-        sun.shadowMapSize = CGSize(width: 4096, height: 4096)
-        sun.automaticallyAdjustsShadowProjection = false
-        sun.orthographicScale = 40
-        sun.zNear = 1
-        sun.zFar = 500
-        sun.shadowBias = 2
-        sunNode.light = sun
-        let sunDir = simd_normalize(V3(0.25, -1.2, -0.88))
-        sunNode.simdPosition = -sunDir * 220
-        sunNode.simdOrientation = simd_quatf(from: V3(0, 0, -1), to: sunDir)
-        rig.addChildNode(sunNode)
-
-        // Water: one big matte plane that follows the camera.
-        let plane = SCNPlane(width: 700, height: 700)
-        let wm = SCNMaterial()
-        wm.lightingModel = .lambert
-        wm.diffuse.contents = UIColor(red: 0.36, green: 0.78, blue: 0.85, alpha: 1)
-        plane.materials = [wm]
-        let water = SCNNode(geometry: plane)
-        water.eulerAngles.x = -.pi / 2
-        water.position.y = World.waterY
-        water.castsShadow = false
-        water.categoryBitMask = GameViewController.categoryScenery
-        rig.addChildNode(water)
-
-        scene.rootNode.addChildNode(worldRoot)
-        sim = Simulation(root: worldRoot)
-
+        sim = Simulation(root: stage.worldRoot)
         target = GameViewController.pickStart()
-        rig.simdPosition = V3(target.x, 0, target.y)
         preloadAroundStart()
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(onPan(_:)))
@@ -193,7 +153,14 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
         let t = g.translation(in: scnView)
         g.setTranslation(.zero, in: scnView)
         lock.lock(); defer { lock.unlock() }
+        untouched = 0
         let h = viewSize.height
+        if chasing {
+            touching = g.state == .began || g.state == .changed
+            orbit.x -= Float(t.x / max(viewSize.width, 1)) * .pi
+            orbit.y = min(max(orbit.y + Float(t.y / max(h, 1)) * 1.5, -0.4), 1.1)
+            return
+        }
         switch g.state {
         case .began, .changed:
             touching = true
@@ -219,6 +186,11 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
         guard s.isFinite, s > 0.01 else { return }
         let loc = g.location(in: scnView)
         lock.lock(); defer { lock.unlock() }
+        untouched = 0
+        if chasing {
+            chaseDistance = min(max(chaseDistance / s, ChaseCamera.minDistance), ChaseCamera.maxDistance)
+            return
+        }
         let c = CGPoint(x: loc.x - viewSize.width / 2, y: loc.y - viewSize.height / 2)
         let anchor = target + groundOffset(c, zoom: zoom, viewHeight: viewSize.height)
         zoom = min(max(zoom / s, GameViewController.minZoom), GameViewController.maxZoom)
@@ -228,31 +200,7 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
 
     @objc private func onTap(_ g: UITapGestureRecognizer) {
         let loc = g.location(in: scnView)
-        // Little fingers are imprecise: look for a vehicle in a small neighbourhood around the tap.
-        let opts: [SCNHitTestOption: Any] = [
-            .searchMode: SCNHitTestSearchMode.all.rawValue,   // see through steam puffs
-            .categoryBitMask: 1,
-        ]
-        var offsets = [CGPoint.zero]
-        for ring in [16, 32] as [CGFloat] {
-            for i in 0..<8 {
-                let a = CGFloat(i) * .pi / 4
-                offsets.append(CGPoint(x: cos(a) * ring, y: sin(a) * ring))
-            }
-        }
-        for o in offsets {
-            let hits = scnView.hitTest(CGPoint(x: loc.x + o.x, y: loc.y + o.y), options: opts)
-            if let n = hits.first(where: { $0.node.name == Layout.vehicleNodeName })?.node {
-                lock.lock(); pokes.append(n); lock.unlock()
-                return
-            }
-        }
-        // Tapped the landscape: glide over there.
-        lock.lock()
-        let c = CGPoint(x: loc.x - viewSize.width / 2, y: loc.y - viewSize.height / 2)
-        glideTo = target + groundOffset(c, zoom: zoom, viewHeight: viewSize.height)
-        velocity = V2(0, 0)
-        lock.unlock()
+        lock.lock(); tap = loc; untouched = 0; lock.unlock()        // the render thread knows where the vehicles are
     }
 
     // MARK: Frame update (render thread)
@@ -262,7 +210,20 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
         lastTime = time
 
         lock.lock()
-        if !touching {
+        let size = viewSize
+        if let p = tap {
+            tap = nil
+            handleTap(p, size)
+        }
+        untouched = touching ? 0 : untouched + dt
+        if let v = ride, v.gone || untouched > GameViewController.longestRide { ride = nil }
+        chasing = ride != nil
+        if let v = ride {
+            target = V2(v.position.x, v.position.z)      // where the overview returns to
+            glideTo = nil
+            velocity = V2(0, 0)
+            if !touching { orbit *= exp(-0.7 * dt) }     // drift back to looking ahead
+        } else if !touching {
             if let g = glideTo {
                 let d = g - target
                 target += d * min(1, dt * 5)
@@ -272,25 +233,80 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
                 velocity *= exp(-3.2 * dt)
             }
         }
-        let tgt = target, z = zoom, size = viewSize
-        let poked = pokes
-        pokes.removeAll()
+        let tgt = target, z = zoom, distance = chaseDistance, look = orbit
+        let moving = untouched < 0.1 || glideTo != nil || simd_length_squared(velocity) > 1e-4
         lock.unlock()
 
-        rig.simdPosition = V3(tgt.x, 0, tgt.y)
-        cameraNode.camera?.orthographicScale = Double(z)
-        let radius = viewRadius(zoom: z, size: size)
-        sunNode.light?.orthographicScale = Double(radius * 1.15)
+        let pose = updateCamera(dt, tgt, z, distance, look)
+        let focus = V2(pose.focus.x, pose.focus.z)
+        let blend = smoothBlend
+        let wide = viewRadius(zoom: z, size: size)
+        let radius = wide + (ChaseCamera.sight - wide) * blend
+        stage.apply(pose, chase: blend, radius: radius)
+        updateFrameRate(dt, moving: moving || (chaseBlend > 0 && chaseBlend < 1))
 
-        attachBuiltRegions(focus: tgt, radius: radius)
+        attachBuiltRegions(focus: focus, radius: radius)
         streamTimer += dt
         if streamTimer > 0.15 {
             streamTimer = 0
-            streamRegions(focus: tgt, radius: radius)
+            streamRegions(focus: focus, radius: radius)
         }
+        let detail = z < GameViewController.detailZoom || chaseBlend > 0
+        if detail != showDetail {
+            showDetail = detail
+            for d in loaded.values { d.detail.isHidden = !detail }
+        }
+        sim.update(dt: dt, focus: focus, viewRadius: radius)
+    }
 
-        for n in poked { sim.poke(n) }
-        sim.update(dt: dt, focus: tgt, viewRadius: radius)
+    /// A tap on a vehicle rides along with it. Any other tap leaves the ride, or glides there.
+    /// Called with `lock` held.
+    private func handleTap(_ p: CGPoint, _ size: CGSize) {
+        let half = Float(max(size.height, 1)) / 2
+        let c = CGPoint(x: p.x - size.width / 2, y: p.y - size.height / 2)
+        let wide = viewRadius(zoom: zoom, size: size)
+        let reach = wide + (ChaseCamera.tapReach - wide) * smoothBlend
+        if let v = sim.vehicle(at: V2(Float(c.x), -Float(c.y)) / half, slop: 44 / half, reach: reach, seenFrom: currentPose) {
+            if chaseBlend == 0 {
+                orbit = V2(0, 0)
+                chaseDistance = ChaseCamera.defaultDistance
+                chase = ChaseCamera(at: v.position, heading: v.heading)
+            } else {
+                chase?.switchTo(v.position)
+            }
+            ride = v
+        } else if ride != nil {
+            ride = nil
+        } else {
+            glideTo = target + groundOffset(c, zoom: zoom, viewHeight: size.height)
+            velocity = V2(0, 0)
+        }
+    }
+
+    private var currentPose = CameraPose.overview(V2(0, 0), zoom: 13)
+    private var smoothBlend: Float { chaseBlend * chaseBlend * (3 - 2 * chaseBlend) }
+
+    private func updateCamera(_ dt: Float, _ target: V2, _ zoom: Float, _ distance: Float, _ look: V2) -> CameraPose {
+        let step = dt / GameViewController.swoopTime
+        if let v = ride {
+            chase?.update(dt: dt, p: v.position, heading: v.heading, distance: distance, orbit: look)
+            chaseBlend = min(1, chaseBlend + step)
+        } else if chaseBlend > 0 {
+            if chaseBlend == 1 { chase?.unwind() }
+            chaseBlend = max(0, chaseBlend - step)
+        }
+        if ride == nil && chaseBlend == 0 { chase = nil }
+        let overview = CameraPose.overview(target, zoom: zoom)
+        currentPose = chase.map { CameraPose.mix(overview, $0.pose, smoothBlend) } ?? overview
+        return currentPose
+    }
+
+    private func updateFrameRate(_ dt: Float, moving: Bool) {
+        activeTimer = moving ? 0.5 : max(0, activeTimer - dt)
+        let want = activeTimer > 0 ? GameViewController.activeFPS : GameViewController.idleFPS
+        guard want != fps else { return }
+        fps = want
+        DispatchQueue.main.async { [scnView] in scnView.preferredFramesPerSecond = want }
     }
 
     // MARK: Region streaming
@@ -358,8 +374,8 @@ final class GameViewController: UIViewController, SCNSceneRendererDelegate, UIGe
             let k = Key(x: d.rx, z: d.rz)
             pending.remove(k)
             if loaded[k] != nil || regionDistance(k, focus) > radius + 70 { continue }
-            d.node.enumerateHierarchy { n, _ in n.categoryBitMask = GameViewController.categoryScenery }
-            worldRoot.addChildNode(d.node)
+            d.detail.isHidden = !showDetail
+            stage.worldRoot.addChildNode(d.node)
             loaded[k] = d
             sim.addRegion(d)
         }

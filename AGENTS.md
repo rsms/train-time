@@ -17,11 +17,18 @@ target, iOS 17 deployment and Swift 5 language mode. Xcode synchronizes the
 | Working on | Where to look |
 |---|---|
 | Full-screen app, single window, main-thread watchdog | [TrainTimeApp.swift](TrainTime/TrainTimeApp.swift), [Info.plist](Info.plist), [Watchdog.swift](TrainTime/Watchdog.swift) |
-| SceneKit view, gestures, camera, frame loop and region streaming | [GameViewController.swift](TrainTime/GameViewController.swift) |
+| SceneKit view, gestures, frame loop, frame rate and region streaming | [GameViewController.swift](TrainTime/GameViewController.swift) |
+| Overview and chase camera poses | [Camera.swift](TrainTime/Camera.swift) |
+| Light, shadow map, water, haze and clouds | [Stage.swift](TrainTime/Stage.swift) |
 | Seeded terrain, road and rail networks, paths and crossings | [World.swift](TrainTime/World.swift), [Noise.swift](TrainTime/Noise.swift) |
 | Region ownership, shared dimensions and spawn data | [Types.swift](TrainTime/Types.swift) |
-| Static scenery, coloured meshes and cached vehicle models | [RegionBuilder.swift](TrainTime/RegionBuilder.swift), [MeshBuilder.swift](TrainTime/MeshBuilder.swift), [Vehicles.swift](TrainTime/Vehicles.swift) |
-| Traffic, signals, gates, steam, tap reactions and cleanup | [Simulation.swift](TrainTime/Simulation.swift) |
+| Region generation: terrain, tracks, roads, crossings and buildings | [RegionBuilder.swift](TrainTime/RegionBuilder.swift) |
+| Farm, castle, fairground and other landmarks, and where they fit | [Landmarks.swift](TrainTime/Landmarks.swift) |
+| Trees, crops, shores, town and roadside details | [Scenery.swift](TrainTime/Scenery.swift) |
+| Coloured meshes; shared shapes, animals and people | [MeshBuilder.swift](TrainTime/MeshBuilder.swift), [Models.swift](TrainTime/Models.swift) |
+| Cached vehicle models: trains; road, sea and air | [Vehicles.swift](TrainTime/Vehicles.swift), [SpecialVehicles.swift](TrainTime/SpecialVehicles.swift) |
+| Traffic, signals, gates, steam, tap picking and cleanup | [Simulation.swift](TrainTime/Simulation.swift) |
+| Aircraft | [Sky.swift](TrainTime/Sky.swift) |
 
 Use `rg -n 'MARK:' TrainTime` to navigate the longer files. Trace a feature
 across files with a symbol search such as `rg -n 'crossingStop|roadS|railS' TrainTime`.
@@ -43,7 +50,8 @@ across files with a symbol search such as `rg -n 'crossingStop|roadS|railS' Trai
 5. **Measure changes to frame time, streaming and memory.** Compare before and
    after on the same device, OS, build configuration, seed, zoom and camera
    route. Use Instruments Time Profiler and Allocations. Report frame times,
-   stalls and memory growth over repeated passes. The view targets 60 fps.
+   stalls and memory growth over repeated passes. The view runs at 60 fps while
+   touched, gliding or swooping and at 30 fps otherwise, to save the battery.
    State budget changes explicitly and back speed claims with measurements.
 6. **Apply [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md)
    to hot paths.** Bound loops, retries, queues and live object counts. Avoid
@@ -148,8 +156,11 @@ xcrun simctl launch --terminate-running-process "$udid" app.traintime.TrainTime
 
 There is no test target. Check the first frame and moving traffic. Open
 Simulator for gestures. Pan far enough to unload regions, then return and
-check for seams, missing scenery or duplicate gates. Pinch around a landmark,
-tap the landscape to glide and tap a vehicle to make it hop. Exercise the
+check for seams, missing scenery or duplicate gates. Pinch around a landmark
+and tap the landscape to glide. Tap a train, car, boat and aircraft to ride
+along; drag to look round, pinch to move closer, tap another vehicle to switch
+and tap anything else to return. A ride ends by itself after ten minutes
+without a touch. Follow a train through a tunnel. Exercise the
 changed behaviour on an iPad when available, especially for touch, sustained
 performance and Guided Access.
 
@@ -164,8 +175,13 @@ thread. Check for the watchdog fatal error, then relaunch without the variable.
   of build order. Each region owns its west and south road edges and east and
   north rail links. Check both sides of seams, including negative coordinates.
 - Use `V2` for ground coordinates (x, z). In 3D, +Y is up and vehicle-local
-  +Z is forward. Keep the geometry child named `Layout.vehicleNodeName` for
-  hit testing. Reuse cached geometry and batch static scenery with `MeshBuilder`.
+  +Z is forward. Reuse cached geometry and batch static scenery with `MeshBuilder`.
+- Put solid scenery in `Gen.mb`, flat things in `ground` and things too small
+  to see from high up in `tiny`. Only `mb` casts shadows; `tiny` is hidden when
+  zoomed out. Landmarks level the ground, so place them before the terrain.
+- Anything one can ride along with is a `Vehicle`. Set `gone` when it leaves
+  the world so that the camera lets go. Taps pick by projected distance.
+- Trains enter only free blocks. Never force one in, however long it waits.
 - UIKit handles gestures on the main thread. Hand camera state and taps to
   the render thread under `lock`. Build regions independently, pass completed
   `RegionData` through the inbox under `inboxLock` and release locks before

@@ -2,8 +2,8 @@ import SceneKit
 import simd
 
 /// Moves every vehicle in the world: trains that roam the one-way railway network under
-/// block signalling, cars that roam the road lattice (stopping at level crossings), and
-/// boats that wander the open water.
+/// block signalling, cars that roam the road lattice (stopping at level crossings), boats
+/// that wander the open water, and (in `sky`) aircraft.
 ///
 /// All methods are called from SceneKit's render thread, so nothing here is locked.
 /// Robustness matters more than realism: this runs unattended for hours, so every spawned
@@ -38,6 +38,8 @@ final class Simulation {
         static let crossingWarn: Float = 9
         static let gateOpen: Float = 80 * .pi / 180
         static let gateTime: Float = 0.6
+        // Boats
+        static let boatProbeInterval: Float = 0.2
         // Steam
         static let puffLife: Float = 1.5
         static let puffInterval: Float = 0.3
@@ -54,20 +56,22 @@ final class Simulation {
 
     // MARK: Vehicle state (internal so tests can inspect it)
 
-    final class RailVehicle {
-        let holder: SCNNode
+    final class RailVehicle: Vehicle {
+        let node: SCNNode
         /// Distance of this vehicle's centre behind the loco's centre, along the route.
         let offset: Float
         let length: Float
         let steam: Bool
         var puffTimer: Float
-        var burst = 0
-        var burstTimer: Float = 0
         var pos = V3(0, 0, 0)
         var yaw: Float = 0
         var dir = V2(1, 0)
-        init(holder: SCNNode, offset: Float, length: Float, steam: Bool, puffTimer: Float) {
-            self.holder = holder; self.offset = offset; self.length = length
+        var gone = false
+        var position: V3 { pos }
+        var heading: V2 { dir }
+        var size: Float { length / 2 }
+        init(node: SCNNode, offset: Float, length: Float, steam: Bool, puffTimer: Float) {
+            self.node = node; self.offset = offset; self.length = length
             self.steam = steam; self.puffTimer = puffTimer
         }
     }
@@ -116,8 +120,8 @@ final class Simulation {
         }
     }
 
-    final class Car {
-        let holder: SCNNode
+    final class Car: Vehicle {
+        let node: SCNNode
         let halfLen: Float
         let cruise: Float
         var speed: Float = 0
@@ -154,27 +158,40 @@ final class Simulation {
         var pos = V2(0, 0)
         var heading = V2(1, 0)
         var travelled: Float = 0
+        var gone = false
+        var position: V3 { V3(pos.x, Layout.roadY, pos.y) }
+        var size: Float { halfLen }
 
-        init(holder: SCNNode, halfLen: Float, cruise: Float, edge: EdgeKey, path: Path, fwd: Bool, u: Float) {
-            self.holder = holder; self.halfLen = halfLen; self.cruise = cruise
+        init(node: SCNNode, halfLen: Float, cruise: Float, edge: EdgeKey, path: Path, fwd: Bool, u: Float) {
+            self.node = node; self.halfLen = halfLen; self.cruise = cruise
             self.edge = edge; self.path = path; self.fwd = fwd; self.u = u
             self.nextEdge = edge; self.nextPath = path
         }
     }
 
-    final class Boat {
-        let holder: SCNNode
+    final class Boat: Vehicle {
+        let node: SCNNode
+        let kind: BoatKind
         var pos: V2
-        var heading: Float
+        /// Direction of travel as an angle from +x towards +z.
+        var course: Float
         let speed: Float
         let probe: Float
         var turnDir: Float = 0
+        /// Open water ahead, ahead on the left and ahead on the right, as last probed.
+        var free = (ahead: true, left: true, right: true)
+        var probeTimer: Float = 0
+        var puffTimer: Float
         let phase: (Double, Double, Double, Double, Double)
         var travelled: Float = 0
-        init(holder: SCNNode, pos: V2, heading: Float, speed: Float, probe: Float,
+        var gone = false
+        var position: V3 { V3(pos.x, World.waterY, pos.y) }
+        var heading: V2 { V2(cos(course), sin(course)) }
+        var size: Float { kind.length / 2 }
+        init(node: SCNNode, kind: BoatKind, pos: V2, course: Float, speed: Float, puffTimer: Float,
              phase: (Double, Double, Double, Double, Double)) {
-            self.holder = holder; self.pos = pos; self.heading = heading; self.speed = speed
-            self.probe = probe; self.phase = phase
+            self.node = node; self.kind = kind; self.pos = pos; self.course = course; self.speed = speed
+            self.probe = kind.length > 1.8 ? 3.2 : 2.5; self.puffTimer = puffTimer; self.phase = phase
         }
     }
 
@@ -201,11 +218,11 @@ final class Simulation {
     }
 
     private enum RailKind {
-        case steam(Int), diesel(Int), coach(Int), freight(Int, Int), caboose
+        case steam(Int), diesel(Int), bullet(Int, tail: Bool), coach(Int), bulletCoach(Int), freight(Int, Int), caboose
         var isSteam: Bool { if case .steam = self { return true }; return false }
         var length: Float {
             switch self {
-            case .steam, .diesel: return Layout.locoLength
+            case .steam, .diesel, .bullet: return Layout.locoLength
             default: return Layout.carLength
             }
         }
@@ -226,9 +243,9 @@ final class Simulation {
     /// Trains waiting for a junction whose exit link is free (last frame / this frame).
     private var junctionRequests: [Block: (id: ObjectIdentifier, wait: Float)] = [:]
     private var junctionNextRequests: [Block: (id: ObjectIdentifier, wait: Float)] = [:]
-    private var steamByHolder: [ObjectIdentifier: RailVehicle] = [:]
     private(set) var cars: [Car] = []
     private(set) var boats: [Boat] = []
+    let sky: Sky
     private(set) var gates: [RegionKey: [Gate]] = [:]
     private var puffs: [Puff] = []
     private var locks: [Corner: ObjectIdentifier] = [:]
@@ -242,6 +259,7 @@ final class Simulation {
     private var loaded = Set<RegionKey>()
     private var regionEdges: [RegionKey: [EdgeKey]] = [:]
     private var regionSpawns: [RegionKey: [V2]] = [:]
+    private var regionRides: [RegionKey: [ModelRide]] = [:]
     private var respawnTimer: Float = 1
     /// Tests only: keep every train's nodes up to date even when far from the camera.
     var placeAll = false
@@ -263,6 +281,7 @@ final class Simulation {
 
     init(root: SCNNode) {
         self.root = root
+        sky = Sky(root: root)
         let sphere = SCNSphere(radius: 0.14)
         sphere.segmentCount = 8
         let m = SCNMaterial()
@@ -306,6 +325,7 @@ final class Simulation {
         loaded.insert(key)
         regionEdges[key] = data.roadEdges
         regionSpawns[key] = data.boatSpawns
+        regionRides[key] = data.rides
         for x in data.crossings { makeGates(key, x) }
 
         var tg = RNG(hash2(data.rx, data.rz, World.seed &+ 401))
@@ -339,6 +359,7 @@ final class Simulation {
         loaded.remove(key)
         regionEdges[key] = nil
         regionSpawns[key] = nil
+        regionRides.removeValue(forKey: key)?.forEach { $0.gone = true }
     }
 
     // MARK: Frame
@@ -353,9 +374,10 @@ final class Simulation {
         updateTrains(dt, focus, vr, focusOK)
         updateCrossings()
         updateCars(dt)
-        updateBoats(dt)
+        updateBoats(dt, focus, vr)
         updateGates(dt)
         updatePuffs(dt)
+        if focusOK { sky.update(dt, focus: focus, viewRadius: vr) }
 
         if focusOK { cull(focus, vr) }
         respawnTimer -= dt
@@ -370,48 +392,26 @@ final class Simulation {
         }
     }
 
-    // MARK: Poke
+    // MARK: Picking
 
-    func poke(_ node: SCNNode) {
-        hop(node)
-        let ids = [ObjectIdentifier(node)] + (node.parent.map { [ObjectIdentifier($0)] } ?? [])
-        for id in ids {
-            if let v = steamByHolder[id] {
-                v.burst = 5 + rng.int(2)
-                v.burstTimer = 0
-                break
-            }
+    /// The vehicle nearest to a tap, or nil. `at` and `slop` (how far a small finger may miss)
+    /// are in units of half the screen height; see `CameraPose.project`.
+    func vehicle(at tap: V2, slop: Float, seenFrom pose: CameraPose) -> Vehicle? {
+        var best: Vehicle?
+        var bestMiss = slop
+        func consider(_ v: Vehicle) {
+            guard let s = pose.project(v.position + V3(0, 0.3, 0)) else { return }
+            let miss = simd_distance(s.at, tap) - v.size * s.scale
+            if miss < bestMiss { bestMiss = miss; best = v }
         }
-    }
-
-    private func hop(_ n: SCNNode) {
-        if n.action(forKey: "hop") != nil { return }
-        let basePos = n.simdPosition, baseScale = n.simdScale, baseRot = n.simdOrientation
-        let dur: Float = 0.42
-        let wiggle: Float = rng.chance(0.5) ? 0.12 : -0.12
-        let act = SCNAction.customAction(duration: TimeInterval(dur)) { node, elapsed in
-            let t = min(max(Float(elapsed) / dur, 0), 1)
-            var h: Float = 0, sy: Float = 1, roll: Float = 0
-            if t < 0.15 {                       // crouch
-                sy = 1 - 0.18 * sin(.pi * t / 0.15)
-            } else if t < 0.85 {                // jump arc, stretched going up and coming down
-                let b = (t - 0.15) / 0.7
-                h = 0.4 * 4 * b * (1 - b)
-                let s2 = sin(2 * .pi * b)
-                sy = 1 + 0.14 * s2 * s2
-                roll = wiggle * sin(2 * .pi * b) * (1 - b)
-            } else {                            // landing squash
-                sy = 1 - 0.15 * sin(.pi * (t - 0.85) / 0.15)
-            }
-            let sx = 1 / sqrt(sy)
-            node.simdPosition = basePos + V3(0, h, 0)
-            node.simdScale = baseScale * V3(sx, sy, sx)
-            node.simdOrientation = baseRot * simd_quatf(angle: roll, axis: V3(0, 0, 1))
+        for t in trains {
+            for v in t.vehicles where !World.railCovered(v.pos.x, v.pos.z) { consider(v) }
         }
-        let reset = SCNAction.run { node in
-            node.simdPosition = basePos; node.simdScale = baseScale; node.simdOrientation = baseRot
-        }
-        n.runAction(.sequence([act, reset]), forKey: "hop")
+        cars.forEach(consider)
+        boats.forEach(consider)
+        sky.flyers.forEach(consider)
+        for rides in regionRides.values { rides.forEach(consider) }
+        return best
     }
 
     // MARK: - Railway lookups
@@ -450,6 +450,13 @@ final class Simulation {
 
     private func composeTrain(_ g: inout RNG) -> (spec: [RailKind], passenger: Bool) {
         var out: [RailKind] = []
+        if g.chance(0.16) {
+            let paint = g.int(60)
+            out.append(.bullet(paint, tail: false))
+            for _ in 0..<(3 + g.int(3)) { out.append(.bulletCoach(paint)) }
+            out.append(.bullet(paint, tail: true))
+            return (out, true)
+        }
         if g.chance(0.52) {
             out.append(g.chance(0.75) ? .diesel(g.int(60)) : .steam(g.int(60)))
             let n = 6 + g.int(6)
@@ -477,7 +484,9 @@ final class Simulation {
         switch kind {
         case .steam(let v): return Vehicles.steamLoco(v)
         case .diesel(let v): return Vehicles.dieselLoco(v)
+        case .bullet(let v, let tail): return Vehicles.bulletLoco(v, tail: tail)
         case .coach(let v): return Vehicles.coach(v)
+        case .bulletCoach(let v): return Vehicles.bulletCoach(v)
         case .freight(let k, let v): return Vehicles.freightCar(k, v)
         case .caboose: return Vehicles.caboose()
         }
@@ -531,7 +540,7 @@ final class Simulation {
             if i > 0 { off += prevLen / 2 + Layout.coupling + vl / 2 }
             prevLen = vl
             let node = railNode(kind)
-            let v = RailVehicle(holder: node, offset: off, length: vl, steam: kind.isSteam,
+            let v = RailVehicle(node: node, offset: off, length: vl, steam: kind.isSteam,
                                 puffTimer: g.range(0, K.puffInterval))
             vehicles.append(v)
         }
@@ -541,10 +550,7 @@ final class Simulation {
         let t = Train(pieces: [piece], odo: rearAt + rearBehind, cruise: cruise, vehicles: vehicles,
                       frontAhead: frontAhead, rearBehind: rearBehind, passenger: passenger)
         blocks[.link(l)] = ObjectIdentifier(t)
-        for v in vehicles {
-            root.addChildNode(v.holder)
-            if v.steam { steamByHolder[ObjectIdentifier(v.holder)] = v }
-        }
+        for v in vehicles { root.addChildNode(v.node) }
         t.headPos = routePoint(t, t.odo)
         place(t)
         trains.append(t)
@@ -556,9 +562,8 @@ final class Simulation {
         let id = ObjectIdentifier(t)
         for p in t.pieces { release(p.block, id) }
         for v in t.vehicles {
-            steamByHolder[ObjectIdentifier(v.holder)] = nil
-            v.holder.removeAllActions()
-            v.holder.removeFromParentNode()
+            v.gone = true
+            v.node.removeFromParentNode()
         }
         trains.swapAt(i, trains.count - 1)
         trains.removeLast()
@@ -586,8 +591,8 @@ final class Simulation {
             v.pos = V3(m.x, Layout.railTopY, m.y)
             v.yaw = atan2(d.x, d.y)
             v.dir = d
-            v.holder.simdPosition = v.pos
-            v.holder.simdEulerAngles = V3(0, v.yaw, 0)
+            v.node.simdPosition = v.pos
+            v.node.simdEulerAngles = V3(0, v.yaw, 0)
         }
     }
 
@@ -802,23 +807,14 @@ final class Simulation {
 
         // 6. Nodes and steam.
         t.headPos = routePoint(t, t.odo)
-        guard placeAll || (focusOK && simd_distance(t.headPos, focus) - t.length < vr + 25) else {
-            for v in t.vehicles { v.burst = 0 }
-            return
-        }
+        guard placeAll || (focusOK && simd_distance(t.headPos, focus) - t.length < vr + 25) else { return }
         place(t)
         for v in t.vehicles where v.steam {
             v.puffTimer -= dt
             if v.puffTimer <= 0 {
                 v.puffTimer = max(v.puffTimer + K.puffInterval * rng.range(0.85, 1.15), 0.05)
-                if simd_distance(V2(v.pos.x, v.pos.z), focus) < vr { emitPuff(v, size: 1) }
-            }
-            if v.burst > 0 {
-                v.burstTimer -= dt
-                if v.burstTimer <= 0 {
-                    v.burstTimer = 0.07
-                    v.burst -= 1
-                    emitPuff(v, size: 1.35)
+                if simd_distance(V2(v.pos.x, v.pos.z), focus) < vr && !World.railCovered(v.pos.x, v.pos.z) {
+                    emitPuff(v.pos, v.dir, from: Layout.chimney, size: 1)
                 }
             }
         }
@@ -909,13 +905,11 @@ final class Simulation {
 
     // MARK: Steam
 
-    private func emitPuff(_ v: RailVehicle, size: Float) {
+    /// A puff of steam from `from`, given in the space of a vehicle at `at` that faces `dir`.
+    private func emitPuff(_ at: V3, _ dir: V2, from c: V3, size: Float) {
         guard puffs.count < K.maxPuffs else { return }
-        let c = Layout.chimney
-        let cs = cos(v.yaw), sn = sin(v.yaw)
-        let p = V3(v.pos.x + c.x * cs + c.z * sn, v.pos.y + c.y, v.pos.z - c.x * sn + c.z * cs)
+        let p = V3(at.x + c.x * dir.y + c.z * dir.x, at.y + c.y, at.z - c.x * dir.x + c.z * dir.y)
         guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { return }
-        if World.railCovered(p.x, p.z) { return }       // inside a tunnel
         let node = SCNNode(geometry: puffGeometry)
         node.castsShadow = false
         node.simdPosition = p
@@ -923,7 +917,7 @@ final class Simulation {
         node.opacity = 0
         root.addChildNode(node)
         // Drift back along the track a little, plus a touch of randomness.
-        let drift = -v.dir * 0.35 + V2(rng.range(-0.15, 0.15), rng.range(-0.15, 0.15))
+        let drift = -dir * 0.35 + V2(rng.range(-0.15, 0.15), rng.range(-0.15, 0.15))
         puffs.append(Puff(node: node, origin: p, drift: drift, size: size))
     }
 
@@ -994,12 +988,6 @@ final class Simulation {
         return r
     }
 
-    private func pickRoadKind(_ g: inout RNG) -> Int {
-        let r = g.f()
-        let k = r < 0.32 ? 0 : r < 0.64 ? 1 : r < 0.76 ? 2 : r < 0.88 ? 3 : 4
-        return min(k, max(Vehicles.roadKinds - 1, 0))
-    }
-
     /// Spawns one car somewhere on edge `e`. With a focus, only between minDist and maxDist from it.
     private func trySpawnCar(_ e: EdgeKey, _ g: inout RNG, focus: V2?, minDist: Float, maxDist: Float) -> Bool {
         guard cars.count < K.maxCars else { return false }
@@ -1019,11 +1007,9 @@ final class Simulation {
             if d < minDist || d > maxDist { return false }
         }
         for o in cars where simd_distance(o.pos, lp.p) < 2.2 { return false }
-        let kind = pickRoadKind(&g), variant = g.int(60)
-        var len = Vehicles.roadLength(kind)
-        if !len.isFinite || len <= 0 { len = 1 }
+        let kind = g.pick(RoadKind.traffic), variant = g.int(60)
         let node = Vehicles.roadVehicle(kind, variant)
-        let car = Car(holder: node, halfLen: min(max(len, 0.4), 4) / 2, cruise: g.range(1.6, 2.6),
+        let car = Car(node: node, halfLen: kind.length / 2, cruise: g.range(1.6, 2.6),
                       edge: e, path: path, fwd: fwd, u: u)
         car.speed = car.cruise * 0.5
         car.pos = lp.p
@@ -1273,15 +1259,15 @@ final class Simulation {
         guard p.x.isFinite, p.y.isFinite, d.x.isFinite, d.y.isFinite else { c.bad = true; return }
         c.pos = p
         c.heading = d
-        c.holder.simdPosition = V3(p.x, Layout.roadY, p.y)
-        c.holder.simdEulerAngles = V3(0, atan2(d.x, d.y), 0)
+        c.node.simdPosition = V3(p.x, Layout.roadY, p.y)
+        c.node.simdEulerAngles = V3(0, atan2(d.x, d.y), 0)
     }
 
     private func removeCar(at i: Int) {
         let c = cars[i]
         releaseLock(c)
-        c.holder.removeAllActions()
-        c.holder.removeFromParentNode()
+        c.gone = true
+        c.node.removeFromParentNode()
         cars.swapAt(i, cars.count - 1)
         cars.removeLast()
     }
@@ -1297,63 +1283,70 @@ final class Simulation {
     private func trySpawnBoat(_ p: V2, _ g: inout RNG) -> Bool {
         guard boats.count < K.maxBoats, Self.sailable(p) else { return false }
         for b in boats where simd_distance(b.pos, p) < 3 { return false }
-        let r = g.f()
-        var kind = r < 0.35 ? 0 : r < 0.62 ? 1 : r < 0.72 ? 2 : 3
-        kind = min(kind, max(Vehicles.boatKinds - 1, 0))
-        let variant = g.int(60)
-        let cargo = kind == 2
-        let node = Vehicles.boat(kind, variant)
+        let kind = g.pick(BoatKind.traffic)
+        let node = Vehicles.boat(kind, g.int(60))
         let phase = (Double(g.range(0, 6.28)), Double(g.range(0, 6.28)), Double(g.range(0, 6.28)),
                      Double(g.range(0, 6.28)), Double(g.range(0, 6.28)))
-        let boat = Boat(holder: node, pos: p, heading: g.range(-.pi, .pi),
-                        speed: cargo ? g.range(0.5, 0.65) : g.range(0.5, 1.1),
-                        probe: cargo ? 3.2 : 2.5, phase: phase)
+        let boat = Boat(node: node, kind: kind, pos: p, course: g.range(-.pi, .pi),
+                        speed: kind.length > 1.8 ? g.range(0.5, 0.65) : g.range(0.5, 1.1),
+                        puffTimer: g.range(0, 4), phase: phase)
         applyBoat(boat)
         root.addChildNode(node)
         boats.append(boat)
         return true
     }
 
-    /// +1 turns towards increasing heading angle, -1 the other way: whichever side has more water.
-    private func chooseSide(_ b: Boat, _ freeL: Bool, _ freeR: Bool) -> Float {
-        if freeL != freeR { return freeL ? 1 : -1 }
+    /// +1 turns towards increasing course, -1 the other way: whichever side has more water.
+    private func chooseSide(_ b: Boat) -> Float {
+        if b.free.left != b.free.right { return b.free.left ? 1 : -1 }
         var sl = 0, sr = 0
         for a: Float in [0.7, 1.4, 2.1, 2.8] {
-            if Self.sailable(b.pos + Self.dirv(b.heading + a) * b.probe) { sl += 1 }
-            if Self.sailable(b.pos + Self.dirv(b.heading - a) * b.probe) { sr += 1 }
+            if Self.sailable(b.pos + Self.dirv(b.course + a) * b.probe) { sl += 1 }
+            if Self.sailable(b.pos + Self.dirv(b.course - a) * b.probe) { sr += 1 }
         }
         if sl != sr { return sl > sr ? 1 : -1 }
         return rng.chance(0.5) ? 1 : -1
     }
 
-    private func updateBoats(_ dt: Float) {
+    private func updateBoats(_ dt: Float, _ focus: V2, _ vr: Float) {
         let t = time
         for b in boats {
-            let h = b.heading
-            let freeF = Self.sailable(b.pos + Self.dirv(h) * b.probe)
-            let freeL = Self.sailable(b.pos + Self.dirv(h + 0.7) * b.probe)
-            let freeR = Self.sailable(b.pos + Self.dirv(h - 0.7) * b.probe)
-            if freeF && freeL && freeR {
+            // Looking for land is slow (terrain noise) and boats are too: look a few times a second.
+            b.probeTimer -= dt
+            if b.probeTimer <= 0 {
+                b.probeTimer = K.boatProbeInterval
+                b.free = (Self.sailable(b.pos + Self.dirv(b.course) * b.probe),
+                          Self.sailable(b.pos + Self.dirv(b.course + 0.7) * b.probe),
+                          Self.sailable(b.pos + Self.dirv(b.course - 0.7) * b.probe))
+            }
+            let f = b.free
+            if f.ahead && f.left && f.right {
                 b.turnDir = 0
                 let w = 0.16 * sin(t * 0.23 + b.phase.0) + 0.09 * sin(t * 0.61 + b.phase.1)
-                b.heading += Float(w) * dt
+                b.course += Float(w) * dt
             } else {
-                if b.turnDir == 0 { b.turnDir = chooseSide(b, freeL, freeR) }
-                b.heading += b.turnDir * (freeF ? 0.45 : 0.9) * dt
+                if b.turnDir == 0 { b.turnDir = chooseSide(b) }
+                b.course += b.turnDir * (f.ahead ? 0.45 : 0.9) * dt
             }
-            let spd = b.speed * (freeF ? 1 : 0.35)
-            let next = b.pos + Self.dirv(b.heading) * spd * dt
-            if Self.sailable(next) {
+            let next = b.pos + Self.dirv(b.course) * (b.speed * (f.ahead ? 1 : 0.35) * dt)
+            if f.ahead || Self.sailable(next) {
                 b.travelled += simd_distance(next, b.pos)
                 b.pos = next
             } else {
                 // Never step onto land or under a bridge: stay put and keep turning.
-                if b.turnDir == 0 { b.turnDir = chooseSide(b, freeL, freeR) }
-                b.heading += b.turnDir * 0.45 * dt
+                if b.turnDir == 0 { b.turnDir = chooseSide(b) }
+                b.course += b.turnDir * 0.45 * dt
             }
-            if !b.heading.isFinite { b.heading = 0 }
-            if b.heading > .pi { b.heading -= 2 * .pi } else if b.heading < -.pi { b.heading += 2 * .pi }
+            if !b.course.isFinite { b.course = 0 }
+            if b.course > .pi { b.course -= 2 * .pi } else if b.course < -.pi { b.course += 2 * .pi }
             applyBoat(b)
+            if let funnel = b.kind.funnel {
+                b.puffTimer -= dt
+                if b.puffTimer <= 0 {
+                    b.puffTimer = funnel.interval * rng.range(0.85, 1.15)
+                    if simd_distance(b.pos, focus) < vr { emitPuff(b.position, b.heading, from: funnel.at, size: funnel.size) }
+                }
+            }
         }
     }
 
@@ -1362,9 +1355,9 @@ final class Simulation {
         let bob = Float(0.035 * sin(t * 1.7 + b.phase.2))
         let pitch = Float(0.03 * sin(t * 1.3 + b.phase.3))
         let roll = Float(0.05 * sin(t * 1.05 + b.phase.4))
-        let d = Self.dirv(b.heading)
-        b.holder.simdPosition = V3(b.pos.x, World.waterY + bob, b.pos.y)
-        b.holder.simdEulerAngles = V3(pitch, atan2(d.x, d.y), roll)
+        let d = b.heading
+        b.node.simdPosition = V3(b.pos.x, World.waterY + bob, b.pos.y)
+        b.node.simdEulerAngles = V3(pitch, atan2(d.x, d.y), roll)
     }
 
     // MARK: - Culling and topping up
@@ -1380,8 +1373,8 @@ final class Simulation {
         while i < boats.count {
             let b = boats[i]
             if !(simd_distance(b.pos, focus) <= far) {
-                b.holder.removeAllActions()
-                b.holder.removeFromParentNode()
+                b.gone = true
+                b.node.removeFromParentNode()
                 boats.swapAt(i, boats.count - 1)
                 boats.removeLast()
             } else {

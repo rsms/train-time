@@ -5,19 +5,16 @@ import simd
 ///
 /// Conventions: forward is local +Z, up is +Y, every model is centred on its length at the origin.
 /// Rail vehicles have y = 0 at the top of the rails, road vehicles at the road surface,
-/// boats at the waterline. Each call returns a holder node with exactly one child named
-/// `Layout.vehicleNodeName` carrying the (shared, cached) geometry.
+/// boats at the waterline. Each call returns a new node sharing cached geometry.
+/// See SpecialVehicles.swift for the more exciting ones.
 enum Vehicles {
-    static let freightKinds = 6   // 0 boxcar, 1 tanker, 2 coal hopper, 3 flat car with logs, 4 container car, 5 open gondola
-    static let roadKinds = 5      // 0 small car, 1 hatchback/taxi, 2 bus, 3 truck with cargo box, 4 pickup or van
-    static let boatKinds = 4      // 0 sailboat, 1 tugboat, 2 cargo ship, 3 small fishing/rowing boat
 
     // MARK: - Geometry cache
 
     private static var cache: [String: SCNGeometry] = [:]
     private static let lock = NSLock()
 
-    private static func make(_ key: String, _ build: (MeshBuilder) -> Void) -> SCNNode {
+    static func make(_ key: String, _ build: (MeshBuilder) -> Void) -> SCNNode {
         lock.lock()
         var geo = cache[key]
         lock.unlock()
@@ -30,35 +27,31 @@ enum Vehicles {
             if let existing = cache[key] { geo = existing } else { cache[key] = g; geo = g }
             lock.unlock()
         }
-        let child = SCNNode(geometry: geo!)
-        child.name = Layout.vehicleNodeName
-        let holder = SCNNode()
-        holder.addChildNode(child)
-        return holder
+        return SCNNode(geometry: geo!)
     }
 
-    @inline(__always) private static func wrap(_ v: Int, _ n: Int) -> Int { ((v % n) + n) % n }
+    @inline(__always) static func wrap(_ v: Int, _ n: Int) -> Int { ((v % n) + n) % n }
 
     // MARK: - Shared colours
 
-    private static let ink = rgb(0x34343C)
-    private static let tyre = rgb(0x2E2E36)
-    private static let glass = rgb(0x33405A)
-    private static let cream = rgb(0xF3E6C8)
-    private static let white = rgb(0xF4F1EA)
-    private static let gold = rgb(0xF2C14E)
-    private static let lamp = rgb(0xFFF1B5)
-    private static let tailLamp = rgb(0xD8352B)
-    private static let steel = rgb(0xB9BDC4)
-    private static let bumperGrey = rgb(0x6A6A74)
-    private static let red = rgb(0xD9443A)
-    private static let woodLight = rgb(0xC9935A)
-    private static let woodDark = rgb(0x8A5A36)
+    static let ink = rgb(0x34343C)
+    static let tyre = rgb(0x2E2E36)
+    static let glass = rgb(0x33405A)
+    static let cream = rgb(0xF3E6C8)
+    static let white = rgb(0xF4F1EA)
+    static let gold = rgb(0xF2C14E)
+    static let lamp = rgb(0xFFF1B5)
+    static let tailLamp = rgb(0xD8352B)
+    static let steel = rgb(0xB9BDC4)
+    static let bumperGrey = rgb(0x6A6A74)
+    static let red = rgb(0xD9443A)
+    static let woodLight = rgb(0xC9935A)
+    static let woodDark = rgb(0x8A5A36)
 
     // MARK: - Shape helpers
 
     /// Closed cylinder starting at `c`, running `len` along `axis` (0 = x, 1 = y, 2 = z).
-    private static func cyl(_ m: MeshBuilder, _ c: V3, _ r: Float, _ len: Float, _ col: V3,
+    static func cyl(_ m: MeshBuilder, _ c: V3, _ r: Float, _ len: Float, _ col: V3,
                             axis: Int, segs: Int = 10, sharp: Bool = true) {
         let z: Float = 0
         let p: [(Float, Float)] = sharp
@@ -68,12 +61,12 @@ enum Vehicles {
     }
 
     /// Wheel centred at (x, y, z), axle along x.
-    private static func wheel(_ m: MeshBuilder, _ x: Float, _ y: Float, _ z: Float, r: Float, w: Float, _ col: V3, segs: Int = 10) {
+    static func wheel(_ m: MeshBuilder, _ x: Float, _ y: Float, _ z: Float, r: Float, w: Float, _ col: V3, segs: Int = 10) {
         cyl(m, V3(x - w / 2, y, z), r, w, col, axis: 0, segs: segs)
     }
 
     /// Road wheel with a light hub cap on its outer face; `side` is -1 or +1.
-    private static func roadWheel(_ m: MeshBuilder, side: Float, x: Float, z: Float, r: Float) {
+    static func roadWheel(_ m: MeshBuilder, side: Float, x: Float, z: Float, r: Float) {
         let w: Float = 0.06
         wheel(m, side * x, r, z, r: r, w: w, tyre)
         let outer = side * x + side * (w / 2 + 0.002)
@@ -84,7 +77,7 @@ enum Vehicles {
         }
     }
 
-    private static func roadAxles(_ m: MeshBuilder, _ zs: [Float], r: Float) {
+    static func roadAxles(_ m: MeshBuilder, _ zs: [Float], r: Float) {
         for z in zs {
             roadWheel(m, side: -1, x: 0.145, z: z, r: r)
             roadWheel(m, side: 1, x: 0.145, z: z, r: r)
@@ -92,7 +85,7 @@ enum Vehicles {
     }
 
     /// Headlights at the front and tail lights at the back of a road vehicle.
-    private static func lights(_ m: MeshBuilder, front: Float, back: Float, y: Float, x: Float = 0.1) {
+    static func lights(_ m: MeshBuilder, front: Float, back: Float, y: Float, x: Float = 0.1) {
         for sx: Float in [-x, x] {
             m.block(sx, y, front + 0.004, 0.06, 0.04, 0.012, lamp)
             m.block(sx, y, back - 0.004, 0.05, 0.035, 0.012, tailLamp)
@@ -102,7 +95,7 @@ enum Vehicles {
     // MARK: - Rail helpers
 
     /// Headstocks (buffer beams) and buffers at both ends; buffers end exactly at ±half.
-    private static func railEnds(_ m: MeshBuilder, half: Float, beam: V3) {
+    static func railEnds(_ m: MeshBuilder, half: Float, beam: V3) {
         for s: Float in [-1, 1] {
             m.block(0, 0.11, s * (half - 0.0375), 0.44, 0.11, 0.025, beam)
             let z0 = s > 0 ? half - 0.025 : -half
@@ -113,7 +106,7 @@ enum Vehicles {
     }
 
     /// Two-axle bogies centred at `centres`; wheels at x = ±gauge.
-    private static func bogies(_ m: MeshBuilder, _ centres: [Float], spread: Float, frame: V3, wheelCol: V3) {
+    static func bogies(_ m: MeshBuilder, _ centres: [Float], spread: Float, frame: V3, wheelCol: V3) {
         let g = Layout.gauge
         for bz in centres {
             m.block(0, 0.03, bz, 0.32, 0.1, spread * 2 + 0.12, frame)
@@ -124,7 +117,7 @@ enum Vehicles {
     }
 
     /// Standard car underframe: bogies, deck (top at y = 0.22), headstocks and buffers. Length = carLength.
-    private static func carBase(_ m: MeshBuilder, deck: V3, deckTop: V3? = nil, beam: V3 = red) {
+    static func carBase(_ m: MeshBuilder, deck: V3, deckTop: V3? = nil, beam: V3 = red) {
         let half = Layout.carLength / 2
         bogies(m, [-0.38, 0.38], spread: 0.12, frame: ink, wheelCol: tyre)
         m.block(0, 0.13, 0, 0.46, 0.09, (half - 0.05) * 2, deck, top: deckTop)
@@ -265,15 +258,20 @@ enum Vehicles {
 
     // MARK: - Freight
 
+    static let freightKinds = 10
+
     static func freightCar(_ kind: Int, _ variant: Int) -> SCNNode {
-        let k = wrap(kind, freightKinds)
-        switch k {
+        switch wrap(kind, freightKinds) {
         case 0: return boxcar(variant)
         case 1: return tanker(variant)
         case 2: return hopper(variant)
         case 3: return logCar(variant)
         case 4: return containerCar(variant)
-        default: return gondola(variant)
+        case 5: return gondola(variant)
+        case 6: return animalCar(variant)
+        case 7: return carCarrier(variant)
+        case 8: return dinosaurCar(variant)
+        default: return presentCar(variant)
         }
     }
 
@@ -358,10 +356,10 @@ enum Vehicles {
         }
     }
 
-    private static let containerColours: [UInt32] = [0xD9443A, 0x3F74C4, 0xF2C14E, 0x4AA36A, 0xEE8232, 0xF4F1EA, 0x8C6BC2, 0x3BA8A0]
+    static let containerColours: [UInt32] = [0xD9443A, 0x3F74C4, 0xF2C14E, 0x4AA36A, 0xEE8232, 0xF4F1EA, 0x8C6BC2, 0x3BA8A0]
 
     /// A ribbed shipping container whose bottom centre is at (x, y, z), length along z.
-    private static func container(_ m: MeshBuilder, _ x: Float, _ y: Float, _ z: Float, w: Float, h: Float, l: Float, _ c: V3, ribs: Int) {
+    static func container(_ m: MeshBuilder, _ x: Float, _ y: Float, _ z: Float, w: Float, h: Float, l: Float, _ c: V3, ribs: Int) {
         let top = simd_min(c * 1.15 + V3(0.03, 0.03, 0.03), V3(1, 1, 1))
         m.block(x, y, z, w, h, l, c, top: top)
         guard ribs > 0 else { return }
@@ -449,25 +447,11 @@ enum Vehicles {
         (0x9A78D0, 0xF4F1EA), // purple
     ]
 
-    private static let roadLengths: [Float] = [0.62, 0.68, 1.05, 1.0, 0.75]
-
-    static func roadLength(_ kind: Int) -> Float { roadLengths[wrap(kind, roadKinds)] }
-
-    static func roadVehicle(_ kind: Int, _ variant: Int) -> SCNNode {
-        switch wrap(kind, roadKinds) {
-        case 0: return smallCar(variant)
-        case 1: return hatchback(variant)
-        case 2: return bus(variant)
-        case 3: return truck(variant)
-        default: return pickupOrVan(variant)
-        }
-    }
-
-    private static func bumpers(_ m: MeshBuilder, half: Float, depth: Float) {
+    static func bumpers(_ m: MeshBuilder, half: Float, depth: Float) {
         for s: Float in [-1, 1] { m.block(0, 0.05, s * (half - depth / 2), 0.33, 0.05, depth, bumperGrey) }
     }
 
-    private static func smallCar(_ variant: Int) -> SCNNode {
+    static func smallCar(_ variant: Int) -> SCNNode {
         let v = wrap(variant, carPaints.count)
         return make("r0-\(v)") { m in
             let body = rgb(carPaints[v].0), roof = rgb(carPaints[v].1)
@@ -481,7 +465,7 @@ enum Vehicles {
         }
     }
 
-    private static func hatchback(_ variant: Int) -> SCNNode {
+    static func hatchback(_ variant: Int) -> SCNNode {
         let v = wrap(variant, carPaints.count)
         return make("r1-\(v)") { m in
             let body = rgb(carPaints[v].0), roof = rgb(carPaints[v].1)
@@ -505,7 +489,7 @@ enum Vehicles {
         (0xE0483C, 0xF4F1EA, 0xF4F1EA),
     ]
 
-    private static func bus(_ variant: Int) -> SCNNode {
+    static func bus(_ variant: Int) -> SCNNode {
         let v = wrap(variant, busPaints.count)
         return make("r2-\(v)") { m in
             let (bc, rc, sc) = busPaints[v]
@@ -528,7 +512,7 @@ enum Vehicles {
         (0xF08A3A, 0xF4F1EA), (0xF4C13A, 0x3F7FD6), (0xF4F1EA, 0xE0483C),
     ]
 
-    private static func truck(_ variant: Int) -> SCNNode {
+    static func truck(_ variant: Int) -> SCNNode {
         let v = wrap(variant, truckPaints.count)
         return make("r3-\(v)") { m in
             let cab = rgb(truckPaints[v].0), box = rgb(truckPaints[v].1)
@@ -549,7 +533,7 @@ enum Vehicles {
 
     private static let vanPaints: [UInt32] = [0xF4F1EA, 0xE0483C, 0x7FD3B0, 0x3F7FD6, 0xF4C13A]
 
-    private static func pickupOrVan(_ variant: Int) -> SCNNode {
+    static func pickupOrVan(_ variant: Int) -> SCNNode {
         let v = wrap(variant, vanPaints.count * 2)
         return make("r4-\(v)") { m in
             let body = rgb(vanPaints[v % vanPaints.count])
@@ -579,32 +563,23 @@ enum Vehicles {
     // MARK: - Boats
 
     /// Convex hull outline in (x, z): square-ish stern, pointed bow at +z.
-    private static func hullOutline(w: Float, stern: Float, shoulder: Float, bow: Float) -> [V2] {
+    static func hullOutline(w: Float, stern: Float, shoulder: Float, bow: Float) -> [V2] {
         let mid = shoulder + (bow - shoulder) * 0.55
         return [V2(-w * 0.95, stern), V2(w * 0.95, stern), V2(w, shoulder), V2(w * 0.66, mid),
                 V2(0, bow), V2(-w * 0.66, mid), V2(-w, shoulder)]
     }
 
     /// Two-tone hull: tapered bottom from -0.06 to `split`, straight topsides up to `top`.
-    private static func hull(_ m: MeshBuilder, _ o: [V2], split: Float, top: Float, bottom: V3, side: V3, deck: V3, taper: Float = 0.6) {
+    static func hull(_ m: MeshBuilder, _ o: [V2], split: Float, top: Float, bottom: V3, side: V3, deck: V3, taper: Float = 0.6) {
         m.extrude(o, -0.06, split, bottom, bottomScale: taper)
         m.extrude(o, split, top, side, top: deck)
-    }
-
-    static func boat(_ kind: Int, _ variant: Int) -> SCNNode {
-        switch wrap(kind, boatKinds) {
-        case 0: return sailboat(variant)
-        case 1: return tugboat(variant)
-        case 2: return cargoShip(variant)
-        default: return smallBoat(variant)
-        }
     }
 
     private static let sailPaints: [(UInt32, UInt32)] = [  // hull, jib
         (0xD9443A, 0xF2C14E), (0x3F74C4, 0xD9443A), (0xF4F1EA, 0x3F74C4), (0xF2C14E, 0xEE8232), (0x3BA8A0, 0xF29BB6),
     ]
 
-    private static func sailboat(_ variant: Int) -> SCNNode {
+    static func sailboat(_ variant: Int) -> SCNNode {
         let v = wrap(variant, sailPaints.count)
         return make("b0-\(v)") { m in
             let hc = rgb(sailPaints[v].0), jib = rgb(sailPaints[v].1)
@@ -630,7 +605,7 @@ enum Vehicles {
         (0xD9443A, 0xF2C14E), (0xEE8232, 0x34343C), (0x3F74C4, 0xF2C14E), (0x4AA36A, 0xF4F1EA), (0xF2C14E, 0xD9443A),
     ]
 
-    private static func tugboat(_ variant: Int) -> SCNNode {
+    static func tugboat(_ variant: Int) -> SCNNode {
         let v = wrap(variant, tugPaints.count)
         return make("b1-\(v)") { m in
             let main = rgb(tugPaints[v].0), band = rgb(tugPaints[v].1)
@@ -655,7 +630,7 @@ enum Vehicles {
         (0x34507A, 0xF2C14E), (0x2E6B4F, 0xD9443A), (0x3A3A44, 0xEE8232), (0xD9443A, 0x3F74C4), (0x3F7FD6, 0xF4F1EA),
     ]
 
-    private static func cargoShip(_ variant: Int) -> SCNNode {
+    static func cargoShip(_ variant: Int) -> SCNNode {
         let v = wrap(variant, shipPaints.count * 3)
         return make("b2-\(v)") { m in
             let side = rgb(shipPaints[v % shipPaints.count].0), funnel = rgb(shipPaints[v % shipPaints.count].1)
@@ -690,7 +665,7 @@ enum Vehicles {
         (0xF4F1EA, 0x3F74C4), (0x4AA36A, 0xF4F1EA), (0xD9443A, 0xF4F1EA), (0xF2C14E, 0x3F74C4), (0x3F74C4, 0xF2C14E),
     ]
 
-    private static func smallBoat(_ variant: Int) -> SCNNode {
+    static func smallBoat(_ variant: Int) -> SCNNode {
         let v = wrap(variant, smallBoatPaints.count)
         return make("b3-\(v)") { m in
             let hc = rgb(smallBoatPaints[v].0), rim = rgb(smallBoatPaints[v].1)

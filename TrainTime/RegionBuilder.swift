@@ -3,7 +3,7 @@ import simd
 
 /// Builds the static scenery of one region: terraced terrain, roads, the region's railway
 /// junction and the links it owns (bridges, level crossings, tunnel portals, mound tunnels,
-/// station), towns, woods, fields and the odd landmark.
+/// station), towns, woods, fields and landmarks (see Landmarks.swift and Scenery.swift).
 /// Everything is a pure function of (rx, rz, World.seed), so regions can be rebuilt at will.
 enum RegionBuilder {
     /// What was placed in a region (for tests and debugging).
@@ -22,18 +22,20 @@ enum RegionBuilder {
         let data = RegionData(rx: rx, rz: rz)
         let g = Gen(rx: rx, rz: rz)
         g.run(data)
-        if !g.mb.isEmpty {
-            let n = SCNNode(geometry: g.mb.geometry())
-            n.name = "scenery"
-            data.node.addChildNode(n)
-        }
+        let half = World.Rf / 2, corner = V2(g.ox, g.oz)
+        for n in g.mb.chunkNodes(origin: corner, size: half, n: 2) { data.node.addChildNode(n) }
+        // Flat and tiny things cast no shadow worth drawing: leave them out of the shadow map.
+        for n in g.ground.chunkNodes(origin: corner, size: half, n: 2) { n.castsShadow = false; data.node.addChildNode(n) }
+        for n in g.tiny.chunkNodes(origin: corner, size: half, n: 2) { n.castsShadow = false; data.detail.addChildNode(n) }
+        for n in g.moving { data.node.addChildNode(n) }
+        data.rides = g.rides
         return (data, g.stats)
     }
 }
 
 // MARK: - Palette
 
-private enum Pal {
+enum Pal {
     /// Terrace tops by level 0...9: sand, yellow-green to deep green, ochre rock, snow.
     static let level: [V3] = ([
         0xEDDBA8, // 0 beach
@@ -46,6 +48,10 @@ private enum Pal {
         0xB79469, // 7
         0xECEEEA, // 8 snow
         0xF9FAF7, // 9
+    ] as [UInt32]).map(rgb)
+    /// Bare faces of the terraces by level.
+    static let cliff: [V3] = ([
+        0xD9BF86, 0xC9A06C, 0xC4986A, 0xBB8F63, 0xB2875E, 0xB08A60, 0xA37F5C, 0x977455, 0xB9B4AE, 0xD5DADD,
     ] as [UInt32]).map(rgb)
     static let paving = rgb(0xF2EBDA)
     static let straw = rgb(0xEAD480)
@@ -102,7 +108,7 @@ private enum Pal {
 
 // MARK: - Shapes (lathe profiles, shared and immutable)
 
-private enum Shp {
+enum Shp {
     static let trunk: [(Float, Float)] = [(0.05, 0), (0.045, 0.22)]
     static let crown: [(Float, Float)] = [(0, 0), (0.3, 0.06), (0.36, 0.24), (0.25, 0.46), (0, 0.53)]
     static let pineTrunk: [(Float, Float)] = [(0.045, 0), (0.04, 0.16)]
@@ -125,22 +131,32 @@ private enum Shp {
     static let tankRoof: [(Float, Float)] = [(0.38, 0), (0, 0.2)]
 }
 
-@inline(__always) private func smooth01(_ t: Float) -> Float {
+@inline(__always) func smooth01(_ t: Float) -> Float {
     let c = min(max(t, 0), 1)
     return c * c * (3 - 2 * c)
 }
 
-private let up = V3(0, 1, 0)
+let up = V3(0, 1, 0)
 
 // MARK: - Generator (one instance per build call; no shared mutable state)
 
-private final class Gen {
+final class Gen {
     let rx: Int, rz: Int
     let ox: Float, oz: Float
     let R = World.R
     let G = World.R + 2
     let seed = World.seed
+    /// Everything solid enough to cast a shadow.
     let mb = MeshBuilder()
+    /// Flat things: tracks, roads, painted lines, shallows.
+    let ground = MeshBuilder()
+    /// Things too small to see from high up: flowers, grass, crops.
+    let tiny = MeshBuilder()
+    /// Self-turning parts and parked vehicles.
+    var moving: [SCNNode] = []
+    var rides: [ModelRide] = []
+    /// Where the landmark being drawn stands.
+    var frame: (p: V3, yaw: Float) = (V3(0, 0, 0), 0)
 
     /// (R+2)^2 grid with a one-tile border: terrace level and distance to road/rail.
     var lv: [Int8]
@@ -189,11 +205,13 @@ private final class Gen {
     func run(_ data: RegionData) {
         sample()
         classify()
-        terrain()
         roads(data)
         railway(data)
-        landmarks()
+        landmarks()          // levels the ground it stands on, so before the terrain
+        terrain()
+        shallows()
         scenery()
+        roadside()
         boats(data)
     }
 
@@ -237,6 +255,9 @@ private final class Gen {
                     let alongX = rand01(Int(floor(x / 17)), Int(floor(z / 17)), seed &+ 42) < 0.5
                     let p = alongX ? (gz & 1) : (gx & 1)
                     c = p == 0 ? Pal.straw : Pal.crop
+                } else {
+                    // Soft patches of lighter and darker ground (few shades, so tiles still merge).
+                    c *= [0.955, 1, 1.045][min(Int(valueNoise(x / 6, z / 6, seed &+ 61) * 3), 2)]
                 }
                 topCol[k] = c
             }
@@ -263,34 +284,27 @@ private final class Gen {
                 i = e
             }
         }
-        // Walls down to lower neighbours (into the sea where the neighbour is water).
+        // Walls down to lower neighbours (into the sea where the neighbour is water): a rim of
+        // turf hanging over a face of earth, sand or rock.
+        let sides: [(di: Int, dj: Int, a: V2, b: V2)] = [
+            (-1, 0, V2(0, 0), V2(0, 1)), (1, 0, V2(1, 0), V2(1, 1)), (0, -1, V2(0, 0), V2(1, 0)), (0, 1, V2(0, 1), V2(1, 1)),
+        ]
         for j in 0..<R {
-            let z0 = oz + Float(j), z1 = z0 + 1
             for i in 0..<R {
                 let L = level(i, j)
                 if L < 0 { continue }
                 let y = Float(L) * st
-                let wc = topCol[i + j * R] * 0.82
-                let x0 = ox + Float(i), x1 = x0 + 1
-                var n = level(i - 1, j)
-                if n < L {
+                let turf = topCol[i + j * R] * 0.86
+                let face = town[i + j * R] ? Pal.stone * 0.9 : Pal.cliff[L]
+                let o = V2(ox + Float(i), oz + Float(j))
+                for s in sides {
+                    let n = level(i + s.di, j + s.dj)
+                    if n >= L { continue }
                     let yb: Float = n < 0 ? -0.7 : Float(n) * st
-                    mb.face([V3(x0, y, z0), V3(x0, y, z1), V3(x0, yb, z1), V3(x0, yb, z0)], wc, out: V3(-1, 0, 0))
-                }
-                n = level(i + 1, j)
-                if n < L {
-                    let yb: Float = n < 0 ? -0.7 : Float(n) * st
-                    mb.face([V3(x1, y, z0), V3(x1, y, z1), V3(x1, yb, z1), V3(x1, yb, z0)], wc, out: V3(1, 0, 0))
-                }
-                n = level(i, j - 1)
-                if n < L {
-                    let yb: Float = n < 0 ? -0.7 : Float(n) * st
-                    mb.face([V3(x0, y, z0), V3(x1, y, z0), V3(x1, yb, z0), V3(x0, yb, z0)], wc, out: V3(0, 0, -1))
-                }
-                n = level(i, j + 1)
-                if n < L {
-                    let yb: Float = n < 0 ? -0.7 : Float(n) * st
-                    mb.face([V3(x0, y, z1), V3(x1, y, z1), V3(x1, yb, z1), V3(x0, yb, z1)], wc, out: V3(0, 0, 1))
+                    let a = o + s.a, b = o + s.b, out = V3(Float(s.di), 0, Float(s.dj))
+                    let rim = y - 0.09
+                    mb.face([V3(a.x, y, a.y), V3(b.x, y, b.y), V3(b.x, rim, b.y), V3(a.x, rim, a.y)], turf, out: out)
+                    mb.face([V3(a.x, rim, a.y), V3(b.x, rim, b.y), V3(b.x, yb, b.y), V3(a.x, yb, a.y)], face, out: out)
                 }
             }
         }
@@ -337,11 +351,11 @@ private final class Gen {
         let len = p.length
         // Keep the level crossing free of paint and parapets.
         let cs: Float = crossing?.roadS ?? -100
-        mb.ribbon(p, 0, len, width: Layout.roadWidth, y: y, thick: 0.14, Pal.asphalt)
+        ground.ribbon(p, 0, len, width: Layout.roadWidth, y: y, thick: 0.14, Pal.asphalt)
         var s: Float = 1.2
         while s + 0.45 <= len - 1.2 {
             if s + 0.45 < cs - 1.0 || s > cs + 1.0 {
-                mb.ribbon(p, s, s + 0.45, width: 0.07, y: y + 0.004, Pal.dash, stepLen: 0.5)
+                ground.ribbon(p, s, s + 0.45, width: 0.07, y: y + 0.004, Pal.dash, stepLen: 0.5)
             }
             s += 0.95
         }
@@ -418,10 +432,10 @@ private final class Gen {
         let len = p.length
         let by = Layout.ballastY
         if let g = gap {
-            if g.0 > 0 { mb.ribbon(p, 0, g.0, width: Layout.ballastWidth, y: by, thick: 0.12, Pal.ballast, stepLen: 0.4) }
-            if g.1 < len { mb.ribbon(p, g.1, len, width: Layout.ballastWidth, y: by, thick: 0.12, Pal.ballast, stepLen: 0.4) }
+            if g.0 > 0 { ground.ribbon(p, 0, g.0, width: Layout.ballastWidth, y: by, thick: 0.12, Pal.ballast, stepLen: 0.4) }
+            if g.1 < len { ground.ribbon(p, g.1, len, width: Layout.ballastWidth, y: by, thick: 0.12, Pal.ballast, stepLen: 0.4) }
         } else {
-            mb.ribbon(p, 0, len, width: Layout.ballastWidth, y: by, thick: 0.12, Pal.ballast, stepLen: 0.4)
+            ground.ribbon(p, 0, len, width: Layout.ballastWidth, y: by, thick: 0.12, Pal.ballast, stepLen: 0.4)
         }
 
         let n = max(1, Int(len / 0.4))
@@ -439,21 +453,21 @@ private final class Gen {
                 mine.append(q)
             }
             let d = p.dir(s)
-            mb.setXf(at: V3(q.x, by, q.y), yaw: atan2(d.x, d.y))
-            mb.block(0, 0, 0, 0.72, 0.04, 0.13, Pal.sleeper)
+            ground.setXf(at: V3(q.x, by, q.y), yaw: atan2(d.x, d.y))
+            ground.block(0, 0, 0, 0.72, 0.04, 0.13, Pal.sleeper)
         }
-        mb.resetXf()
+        ground.resetXf()
         if dedupe { jSleepers += mine }
 
         for side: Float in [-1, 1] {
             let off = side * Layout.gauge
             if let g = gap {
                 let a = max(0, g.0), b = min(len, g.1)
-                if a > 0 { mb.ribbon(p, 0, a, width: 0.06, offset: off, y: Layout.railTopY, thick: 0.06, Pal.steel, stepLen: 0.4) }
-                mb.ribbon(p, a, b, width: 0.06, offset: off, y: Layout.railTopY, thick: 0.1, Pal.steel, stepLen: 0.4)
-                if b < len { mb.ribbon(p, b, len, width: 0.06, offset: off, y: Layout.railTopY, thick: 0.06, Pal.steel, stepLen: 0.4) }
+                if a > 0 { ground.ribbon(p, 0, a, width: 0.06, offset: off, y: Layout.railTopY, thick: 0.06, Pal.steel, stepLen: 0.4) }
+                ground.ribbon(p, a, b, width: 0.06, offset: off, y: Layout.railTopY, thick: 0.1, Pal.steel, stepLen: 0.4)
+                if b < len { ground.ribbon(p, b, len, width: 0.06, offset: off, y: Layout.railTopY, thick: 0.06, Pal.steel, stepLen: 0.4) }
             } else {
-                mb.ribbon(p, 0, len, width: 0.06, offset: off, y: Layout.railTopY, thick: 0.06, Pal.steel, stepLen: 0.4)
+                ground.ribbon(p, 0, len, width: 0.06, offset: off, y: Layout.railTopY, thick: 0.06, Pal.steel, stepLen: 0.4)
             }
         }
     }
@@ -603,8 +617,8 @@ private final class Gen {
     /// Level crossing: plank deck, stop lines across the right-hand lane of each approach and crossbucks.
     func levelCrossing(_ c: Crossing, _ p: Path, gap: (Float, Float)) {
         let deckY = Layout.roadY + 0.005
-        mb.ribbon(p, gap.0, gap.1, width: Layout.ballastWidth, y: deckY, thick: 0.045, Pal.crossingDeck, stepLen: 0.4)
-        mb.ribbon(p, gap.0, gap.1, width: 0.34, y: deckY + 0.002, Pal.crossingPlanks, stepLen: 0.4)
+        ground.ribbon(p, gap.0, gap.1, width: Layout.ballastWidth, y: deckY, thick: 0.045, Pal.crossingDeck, stepLen: 0.4)
+        ground.ribbon(p, gap.0, gap.1, width: 0.34, y: deckY + 0.002, Pal.crossingPlanks, stepLen: 0.4)
 
         let rp = World.roadPath(vertical: c.road.vertical, c.road.k, c.road.m)
         let ly = Layout.roadY + 0.006
@@ -616,7 +630,7 @@ private final class Gen {
             let r = V2(-d.y, d.x)
             let a = q + r * 0.03 - d * 0.04, b = q + r * 0.53 - d * 0.04
             let e = q + r * 0.53 + d * 0.04, f = q + r * 0.03 + d * 0.04
-            mb.face([V3(a.x, ly, a.y), V3(b.x, ly, b.y), V3(e.x, ly, e.y), V3(f.x, ly, f.y)], Pal.dash, out: up)
+            ground.face([V3(a.x, ly, a.y), V3(b.x, ly, b.y), V3(e.x, ly, e.y), V3(f.x, ly, f.y)], Pal.dash, out: up)
 
             let sSign = c.roadS - sgn * (Layout.crossingStop + 0.4)
             let qs = rp.sample(sSign).p
@@ -749,7 +763,7 @@ private final class Gen {
         let topY = World.infraY + 5 * st
         for sp in [V2(-0.3, -lenTop * 0.28), V2(0.32, lenTop * 0.22)] {
             let w = lw(c, yaw, sp.x, sp.y)
-            roundTree(w.x, topY, w.y, rng.range(0.8, 1.05))
+            roundTree(w.x, topY, w.y, rng.range(0.8, 1.05), rng.pick(Pal.leaf))
         }
     }
 
@@ -904,10 +918,10 @@ private final class Gen {
 
     // MARK: Plants and props
 
-    func roundTree(_ x: Float, _ y: Float, _ z: Float, _ s: Float) {
+    func roundTree(_ x: Float, _ y: Float, _ z: Float, _ s: Float, _ leaf: V3) {
         mb.setXf(at: V3(x, y, z), yaw: rng.f() * 6.283, scale: s)
         mb.lathe(V3(0, 0, 0), Shp.trunk, 5, Pal.trunk)
-        mb.lathe(V3(0, 0.15, 0), Shp.crown, 8, rng.pick(Pal.leaf))
+        mb.lathe(V3(0, 0.15, 0), Shp.crown, 8, leaf)
         mb.resetXf()
     }
 
@@ -934,7 +948,12 @@ private final class Gen {
     }
 
     func palm(_ x: Float, _ y: Float, _ z: Float) {
-        mb.setXf(at: V3(x, y, z), yaw: rng.f() * 6.283, scale: rng.range(0.85, 1.15))
+        mb.setXf(at: V3(x, y, z), yaw: rng.f() * 6.283, scale: rng.range(0.85, 1.4))
+        palmShape()
+        mb.resetXf()
+    }
+
+    func palmShape() {
         mb.lathe(V3(0, 0, 0), Shp.palmTrunk, 5, Pal.palmTrunk)
         let top = V3(0, 0.66, 0)
         for k in 0..<5 {
@@ -945,7 +964,7 @@ private final class Gen {
             mb.face([top, mid + side, tip], Pal.palmLeaf, out: up)
             mb.face([top, tip, mid - side], Pal.palmLeaf, out: up)
         }
-        mb.resetXf()
+        for k in 0..<2 { mb.ball(V3(k == 0 ? 0.05 : -0.04, 0.62, 0.03), 0.035, Pal.trunk, segs: 5) }
     }
 
     func parasol(_ x: Float, _ y: Float, _ z: Float) {
@@ -1046,30 +1065,6 @@ private final class Gen {
         mb.resetXf()
     }
 
-    func windmill(_ x: Float, _ y: Float, _ z: Float) {
-        let yaw = rng.f() * 6.283
-        mb.setXf(at: V3(x, y, z), yaw: yaw)
-        mb.lathe(V3(0, 0, 0), Shp.millTower, 8, Pal.white)
-        mb.lathe(V3(0, 0.95, 0), Shp.millCap, 8, Pal.millCap)
-        mb.face([V3(-0.07, 0, 0.31), V3(0.07, 0, 0.31), V3(0.07, 0.24, 0.29), V3(-0.07, 0.24, 0.29)], Pal.door, out: V3(0, 0, 1))
-        // Hub in front of the cap (local +z), four sails in the local x/y plane.
-        let hub = V3(0, 1.02, 0.3)
-        mb.block(0, 0.98, 0.26, 0.09, 0.09, 0.1, Pal.darkMetal)
-        let a0 = rng.f() * 1.57
-        for k in 0..<4 {
-            let a = a0 + Float(k) * .pi / 2
-            let u = V3(cos(a), sin(a), 0), v = V3(-sin(a), cos(a), 0)
-            let p0 = hub + u * 0.1 - v * 0.02, p1 = hub + u * 0.8 - v * 0.02
-            let p2 = hub + u * 0.8 + v * 0.15, p3 = hub + u * 0.1 + v * 0.15
-            mb.face([p0, p1, p2, p3], Pal.sail, out: V3(0, 0, 1))
-            mb.face([p0, p1, p2, p3], Pal.sail * 0.85, out: V3(0, 0, -1))
-            // Spar.
-            let s0 = hub - v * 0.035, s1 = hub + u * 0.82 - v * 0.035, s2 = hub + u * 0.82 - v * 0.005, s3 = hub - v * 0.005
-            mb.face([s0, s1, s2, s3], Pal.door, out: V3(0, 0, 1))
-        }
-        mb.resetXf()
-    }
-
     func lighthouse(_ x: Float, _ y: Float, _ z: Float) {
         mb.setXf(at: V3(x, y, z))
         mb.lathe(V3(0, 0, 0), Shp.lightBase, 8, Pal.stone)
@@ -1086,144 +1081,11 @@ private final class Gen {
         mb.resetXf()
     }
 
-    // MARK: Landmarks
+    // MARK: Helpers for landmarks and scenery
 
     func free(_ i: Int, _ j: Int) -> Bool {
         let k = i + j * R
         return !occ[k] && !town[k] && !excluded(ox + Float(i) + 0.5, oz + Float(j) + 0.5)
-    }
-
-    func landmarks() {
-        var lr = RNG(hash2(rx, rz, seed &+ 0x1A4D))
-        let st = World.step
-        // Lighthouse on a beach (or level-1 shore) next to water.
-        if lr.chance(0.5) {
-            var cands: [Int] = []
-            for want in 0...1 where cands.isEmpty {
-                for j in 1..<(R - 1) {
-                    for i in 1..<(R - 1) where level(i, j) == want && dst(i, j) >= 2.5 && free(i, j) {
-                        if level(i - 1, j) < 0 || level(i + 1, j) < 0 || level(i, j - 1) < 0 || level(i, j + 1) < 0 {
-                            cands.append(i + j * R)
-                        }
-                    }
-                }
-            }
-            if !cands.isEmpty {
-                let k = cands[lr.int(cands.count)]
-                let i = k % R, j = k / R
-                lighthouse(ox + Float(i) + 0.5, Float(level(i, j)) * st, oz + Float(j) + 0.5)
-                occ[k] = true
-            }
-        }
-        // Windmill on open, flat grass.
-        if lr.chance(0.4) {
-            var cands: [Int] = []
-            for j in 1..<(R - 1) {
-                for i in 1..<(R - 1) {
-                    let L = level(i, j)
-                    guard L == 1 || L == 2, dst(i, j) >= 2.6, free(i, j) else { continue }
-                    let k = i + j * R
-                    guard !field[k], forest[k] < 0.45 else { continue }
-                    if level(i - 1, j) == L && level(i + 1, j) == L && level(i, j - 1) == L && level(i, j + 1) == L {
-                        cands.append(k)
-                    }
-                }
-            }
-            if !cands.isEmpty {
-                let k = cands[lr.int(cands.count)]
-                let i = k % R, j = k / R
-                windmill(ox + Float(i) + 0.5, Float(level(i, j)) * st, oz + Float(j) + 0.5)
-                occ[k] = true
-                for (di, dj) in [(-1, 0), (1, 0), (0, -1), (0, 1)] { occ[(i + di) + (j + dj) * R] = true }
-            }
-        }
-    }
-
-    // MARK: Scenery
-
-    func scenery() {
-        let st = World.step
-        var bales = 0
-        var churchOK = true
-        for j in 0..<R {
-            for i in 0..<R {
-                let k = i + j * R
-                if occ[k] { continue }
-                let L = level(i, j)
-                if L < 0 { continue }
-                let d = dst(i, j)
-                // World's rail distance is measured along the axis, which overestimates the true
-                // distance on slanted links by up to ~15%: keep a slightly wider verge.
-                if d < 1.6 { continue }
-                let x = ox + Float(i) + 0.5, z = oz + Float(j) + 0.5
-                if excluded(x, z) { continue }
-                let y = Float(L) * st
-
-                if town[k] {
-                    let r = rng.f()
-                    if r < 0.47 {
-                        building(i, j, x, y, z, d, churchOK: &churchOK)
-                        occ[k] = true
-                    } else if r < 0.6 {
-                        roundTree(x + rng.range(-0.15, 0.15), y, z + rng.range(-0.15, 0.15), rng.range(0.7, 1.0))
-                    }
-                    continue
-                }
-                if field[k] {
-                    if bales < 10 && rng.chance(0.015) {
-                        hayBales(x, y, z)
-                        bales += 1
-                    }
-                    continue
-                }
-
-                let fn = forest[k]
-                let pForest = smooth01((fn - 0.48) / 0.14) * 0.9 + 0.035
-                let dense = fn > 0.6
-                switch L {
-                case 0:
-                    if rng.chance(0.035) {
-                        if rng.chance(0.6) { palm(x + rng.range(-0.2, 0.2), y, z + rng.range(-0.2, 0.2)) }
-                        else { parasol(x, y, z) }
-                    }
-                case 1...4:
-                    if rng.chance(pForest) {
-                        let pCon: Float = L == 4 ? 0.6 : (L == 3 ? 0.4 : (dense && L == 2 ? 0.2 : 0.03))
-                        if dense && rng.chance(0.55) {
-                            plant(x - 0.2 + rng.range(-0.06, 0.06), y, z - 0.17 + rng.range(-0.06, 0.06), rng.range(0.75, 1.05), pCon)
-                            plant(x + 0.2 + rng.range(-0.06, 0.06), y, z + 0.19 + rng.range(-0.06, 0.06), rng.range(0.75, 1.05), pCon)
-                        } else {
-                            plant(x + rng.range(-0.22, 0.22), y, z + rng.range(-0.22, 0.22), rng.range(0.8, 1.3), pCon)
-                        }
-                    } else if L <= 2 && rng.chance(0.04) {
-                        bush(x + rng.range(-0.25, 0.25), y, z + rng.range(-0.25, 0.25))
-                    }
-                case 5:
-                    if rng.chance(pForest * 0.7) {
-                        conifer(x + rng.range(-0.22, 0.22), y, z + rng.range(-0.22, 0.22), rng.range(0.8, 1.2))
-                    } else if rng.chance(0.12) {
-                        rock(x + rng.range(-0.2, 0.2), y, z + rng.range(-0.2, 0.2), rng.range(0.7, 1.3))
-                    }
-                case 6, 7:
-                    if rng.chance(0.14) {
-                        rock(x + rng.range(-0.2, 0.2), y, z + rng.range(-0.2, 0.2), rng.range(0.7, 1.4))
-                        if rng.chance(0.4) { rock(x + rng.range(-0.3, 0.3), y, z + rng.range(-0.3, 0.3), rng.range(0.4, 0.7)) }
-                    } else if L == 6 && rng.chance(pForest * 0.2) {
-                        conifer(x + rng.range(-0.2, 0.2), y, z + rng.range(-0.2, 0.2), rng.range(0.7, 1.0))
-                    }
-                case 8:
-                    if rng.chance(0.07) {
-                        conifer(x + rng.range(-0.2, 0.2), y, z + rng.range(-0.2, 0.2), rng.range(0.7, 1.0), snow: true)
-                    }
-                default:
-                    break
-                }
-            }
-        }
-    }
-
-    @inline(__always) func plant(_ x: Float, _ y: Float, _ z: Float, _ s: Float, _ pConifer: Float) {
-        if rng.chance(pConifer) { conifer(x, y, z, s) } else { roundTree(x, y, z, s) }
     }
 
     // MARK: Boats

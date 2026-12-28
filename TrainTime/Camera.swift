@@ -160,7 +160,7 @@ struct ChaseCamera {
     /// Finds a view that no hill blocks, and how much flatter it can get before one does.
     private mutating func probe(_ p: V3, yaw: Float, distance: Float) {
         wantLift = max(0, Self.ground(p.x, p.z) - p.y)
-        let eye = V3(p.x, p.y + 0.7 + wantLift, p.z)
+        let eye = V3(p.x + lead.x, p.y + 0.7 + wantLift, p.z + lead.y)      // where the camera looks
         let back = V2(sin(yaw), cos(yaw))
         func isClear(_ pitch: Float) -> Bool {
             for t: Float in [0.35, 0.7, 1] {

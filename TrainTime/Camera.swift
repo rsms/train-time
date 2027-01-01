@@ -77,6 +77,8 @@ struct ChaseCamera {
     static let flyerReach: Float = 42
     private static let fov: Float = 50 * .pi / 180
     private static let restPitch: Float = 0.33
+    /// As flat as the viewer can drag the view, where no hill is in the way.
+    private static let flattestPitch: Float = 0.12
     /// Rides a little to one side, to show the length of the vehicle and not just its back.
     private static let sideYaw: Float = 0.42
     private static let steepestPitch: Float = 1.35
@@ -93,6 +95,9 @@ struct ChaseCamera {
     private var pitch: Float = restPitch
     private var wantLift: Float = 0
     private var wantPitch: Float = restPitch
+    /// How flat the viewer can drag the view here without a hill blocking it.
+    private var floorPitch: Float = flattestPitch
+    private var wantFloorPitch: Float = flattestPitch
     private var probeTimer: Float = 0
 
     /// Starts behind a vehicle seen from the overview.
@@ -140,10 +145,11 @@ struct ChaseCamera {
         lead += (heading * Self.leadDistance - lead) * ease
         lift += (wantLift - lift) * ease
         pitch += (wantPitch - pitch) * ease
+        floorPitch += (wantFloorPitch - floorPitch) * ease
 
         pose.focus = p + catchUp + V3(lead.x, 0.7 + lift, lead.y)
         pose.yaw = yaw
-        pose.pitch = min(max(pitch + orbit.y, 0.12), Self.steepestPitch)
+        pose.pitch = min(max(pitch + orbit.y, floorPitch), Self.steepestPitch)
         pose.halfHeight = distance * tan(Self.fov / 2)
     }
 
@@ -151,22 +157,27 @@ struct ChaseCamera {
         Float(max(World.tile(floor(x) + 0.5, floor(z) + 0.5).level, 0)) * World.step
     }
 
-    /// Finds the flattest view that no hill blocks.
+    /// Finds a view that no hill blocks, and how much flatter it can get before one does.
     private mutating func probe(_ p: V3, yaw: Float, distance: Float) {
         wantLift = max(0, Self.ground(p.x, p.z) - p.y)
-        let eye = V3(p.x, p.y + 0.7 + wantLift, p.z)
+        let eye = V3(p.x + lead.x, p.y + 0.7 + wantLift, p.z + lead.y)      // where the camera looks
         let back = V2(sin(yaw), cos(yaw))
-        wantPitch = Self.restPitch
-        while wantPitch < Self.steepestPitch {
-            var clear = true
+        func isClear(_ pitch: Float) -> Bool {
             for t: Float in [0.35, 0.7, 1] {
                 let r = distance * t
-                let y = eye.y + r * sin(wantPitch), h = r * cos(wantPitch)
-                if y < Self.ground(eye.x + back.x * h, eye.z + back.y * h) + Self.clearance * t { clear = false; break }
+                let y = eye.y + r * sin(pitch), h = r * cos(pitch)
+                if y < Self.ground(eye.x + back.x * h, eye.z + back.y * h) + Self.clearance * t { return false }
             }
-            if clear { return }
-            wantPitch += 0.15
+            return true
         }
-        wantPitch = Self.steepestPitch
+        wantPitch = Self.restPitch
+        while wantPitch < Self.steepestPitch && !isClear(wantPitch) { wantPitch += 0.15 }
+        wantPitch = min(wantPitch, Self.steepestPitch)
+        wantFloorPitch = wantPitch
+        while wantFloorPitch > Self.flattestPitch {
+            let flatter = max(wantFloorPitch - 0.07, Self.flattestPitch)
+            guard isClear(flatter) else { break }
+            wantFloorPitch = flatter
+        }
     }
 }
